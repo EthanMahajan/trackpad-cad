@@ -8,7 +8,6 @@ namespace {
 
 constexpr double minimum_separation = 0.015;
 constexpr std::uint64_t maximum_gap = 80'000;
-constexpr double pinch_to_pan = 0.25;
 
 Vector operator+(Vector a, Vector b) { return {a.x + b.x, a.y + b.y}; }
 Vector operator-(Vector a, Vector b) { return {a.x - b.x, a.y - b.y}; }
@@ -132,8 +131,10 @@ Navigation GestureEngine::update(const Frame& frame) {
     }
 
     const double dt = (frame.microseconds - previous_time_) * 1e-6;
+    const bool allow_pinch = drag != Drag::orbit || !settings_.exclusive_orbit;
     Vector movement = pair.center - previous_->center;
-    double zoom = std::log(pair.distance / previous_->distance);
+    const double separation_travel = std::abs(pair.distance - previous_->distance) / 2;
+    double zoom = allow_pinch ? std::log(pair.distance / previous_->distance) : 0;
     previous_ = pair;
     previous_time_ = frame.microseconds;
 
@@ -144,9 +145,12 @@ Navigation GestureEngine::update(const Frame& frame) {
     }
 
     pan_started_ |= length(pair.center - initial_center_) >= settings_.pan_threshold;
-    pinch_started_ |= std::abs(std::log(pair.distance / initial_distance_)) >= settings_.pinch_threshold;
+    pinch_started_ |= allow_pinch &&
+        std::abs(std::log(pair.distance / initial_distance_)) >= settings_.pinch_threshold;
     const double pan_score = pan_started_ ? length(movement) : 0;
-    const double zoom_score = pinch_started_ ? std::abs(zoom) * pinch_to_pan : 0;
+    // Compare the distance a finger traveled when spreading with the distance
+    // both fingers translated. Log zoom is for scaling the camera, not classification.
+    const double zoom_score = pinch_started_ ? separation_travel : 0;
     const auto before = intent_;
     if (settings_.arbitration != Arbitration::simultaneous) {
         if (intent_ == Intent::undecided && (pan_score > 0 || zoom_score > 0)) {
@@ -187,7 +191,7 @@ Navigation GestureEngine::update(const Frame& frame) {
         return -std::expm1(-6.283185307179586 * std::max(cutoff, 0.001) * dt);
     };
     filtered_pan_ = filtered_pan_ + (movement * (1.0 / dt) - filtered_pan_) * alpha(pan_speed);
-    filtered_zoom_ += (zoom / dt - filtered_zoom_) * alpha(zoom_speed * pinch_to_pan);
+    filtered_zoom_ += (zoom / dt - filtered_zoom_) * alpha(zoom_speed * 0.25);
     const double velocity_alpha = -std::expm1(-dt / std::max(settings_.velocity_window, 0.001));
     pan_velocity_ = pan_velocity_ + (filtered_pan_ - pan_velocity_) * velocity_alpha;
     zoom_velocity_ += (filtered_zoom_ - zoom_velocity_) * velocity_alpha;

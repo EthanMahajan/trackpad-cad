@@ -73,7 +73,13 @@ def read_profile():
                   ('camera_pan_gain', 'camera_orbit_radians', 'camera_zoom_gain'))
     if any(not math.isfinite(gain) or gain == 0 or abs(gain) > 20 for gain in gains):
         raise ValueError('Camera gains must be finite, nonzero and within ±20')
-    return profile, backend, gains, data.get('diagnostics') is True
+    directions = []
+    for key in ('invert_pan_x', 'invert_pan_y', 'invert_orbit_x', 'invert_orbit_y'):
+        inverted = data.get(key, False)
+        if not isinstance(inverted, bool):
+            raise ValueError(f'{key} must be true or false')
+        directions.append(-1 if inverted else 1)
+    return profile, backend, (*gains, *directions), data.get('diagnostics') is True
 
 
 def report_diagnostics():
@@ -116,11 +122,13 @@ def update_camera(drag, dx, dy, log_zoom, x, y):
         if not (0 < width < 1e12 and 0 < height < 1e12):
             return False
         old_extents = (width, height)
-        pan_gain, orbit_gain, zoom_gain = _camera_options
+        pan_gain, orbit_gain, zoom_gain, pan_x, pan_y, orbit_x, orbit_y = _camera_options
+        if drag == 2:
+            log_zoom = 0
         anchor = viewport.screenToView(adsk.core.Point2D.create(x, y)) if log_zoom else None
         offset = (anchor.x / viewport.width - .5, anchor.y / viewport.height - .5) if anchor else (0, 0)
-        pan = (dx * pan_gain, dy * pan_gain) if drag == 1 else (0, 0)
-        orbit = (dx * orbit_gain, dy * orbit_gain) if drag == 2 else (0, 0)
+        pan = (dx * pan_gain * pan_x, dy * pan_gain * pan_y) if drag == 1 else (0, 0)
+        orbit = (dx * orbit_gain * orbit_x, dy * orbit_gain * orbit_y) if drag == 2 else (0, 0)
         eye, target, up, width, height = transform(
             eye, target, up, width, height, offset, pan, orbit, log_zoom * zoom_gain, ortho)
         camera.isSmoothTransition = False
@@ -195,7 +203,7 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-live.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-motion.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []

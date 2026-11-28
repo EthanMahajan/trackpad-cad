@@ -1,3 +1,4 @@
+#include "camera_motion.hpp"
 #include "navigation_backend.hpp"
 #include "raw_touchpad.hpp"
 
@@ -10,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
-#include <utility>
 
 namespace {
 
@@ -38,6 +38,10 @@ using CreateTouchpad = HSYNTHETICPOINTERDEVICE (WINAPI*)(const SyntheticParams*)
 
 std::uint64_t now() {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+bool shift_held() {
+    return (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 }
 
 template<class Function>
@@ -202,6 +206,7 @@ cad::GestureSettings settings(Profile profile) {
     config.pan.inertia.enabled = (profile.inertia_mask & 1) != 0;
     config.orbit.inertia.enabled = (profile.inertia_mask & 2) != 0;
     config.zoom.inertia.enabled = (profile.inertia_mask & 4) != 0;
+    config.exclusive_orbit = true;
     return config;
 }
 
@@ -406,9 +411,9 @@ private:
         ++counters_.raw_frames;
         counters_.shift_frames += frame.shift;
         last_input_ = frame.microseconds;
-        if (down != 2 || frame.shift != last_shift_) {
+        sync_shift(frame.shift);
+        if (down != 2) {
             backend_.finish();
-            last_shift_ = frame.shift;
         }
         output(engine_.update(frame));
         if (down == 0) {
@@ -575,7 +580,7 @@ private:
         ++counters_.accepted_frames;
         cad::Frame frame;
         frame.microseconds = now();
-        frame.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        frame.shift = shift_held();
         frame.count = count;
         std::size_t down{};
         for (std::size_t i = 0; i < frame.count; ++i) {
@@ -586,12 +591,24 @@ private:
                 p.ptHimetricLocationRaw.y / 10'000.0, contact, (p.pointerFlags & POINTER_FLAG_CANCELED) == 0};
         }
         last_input_ = frame.microseconds;
-        if (down != 2 || frame.shift != last_shift_) {
+        sync_shift(frame.shift);
+        if (down != 2) {
             backend_.finish();
-            last_shift_ = frame.shift;
         }
         output(engine_.update(frame));
         ensure_timer();
+    }
+
+    void sync_shift(bool shift) {
+        if (shift == last_shift_) {
+            return;
+        }
+        last_shift_ = shift;
+        // A posted delivery can outlive the contact frame that queued it.
+        // Drop the old mode's motion before the camera sees the new mode.
+        pending_motion_.clear();
+        backend_.cancel();
+        engine_.cancel();
     }
 
     void output(const cad::Navigation& motion) {
@@ -599,30 +616,33 @@ private:
             backend_.apply(motion);
             return;
         }
-        if (motion.translation.x != 0 || motion.translation.y != 0) {
-            auto& total = motion.drag == cad::Drag::orbit ? pending_orbit_ : pending_pan_;
-            total.x += motion.translation.x;
-            total.y += motion.translation.y;
-        }
-        pending_zoom_ += motion.log_zoom;
         if (motion.translation.x != 0 || motion.translation.y != 0 || motion.log_zoom != 0) {
+            pending_motion_.add(motion);
             queue_camera();
         }
     }
 
     void queue_camera() {
-        if (post_pending_ || delivery_timer_ || delivery_active_) {
+        if (post_pending_ || delivery_active_ || pending_motion_.empty()) {
             return;
         }
         const auto time = now();
         constexpr std::uint64_t minimum_interval = 11'000;
         const auto since_delivery = time - last_delivery_;
         if (since_delivery < minimum_interval) {
+            if (delivery_timer_) {
+                return;
+            }
             const auto delay = static_cast<UINT>((minimum_interval - since_delivery + 999) / 1000);
             delivery_timer_ = SetTimer(window_, delivery_tick_id, delay, nullptr) != 0;
             if (delivery_timer_) {
                 return;
             }
+        }
+        // A new HID frame may make delivery due before the Windows timer fires.
+        if (delivery_timer_) {
+            KillTimer(window_, delivery_tick_id);
+            delivery_timer_ = false;
         }
         post_pending_ = PostMessageW(window_, motion_message_, reinterpret_cast<WPARAM>(this), 0) != 0;
         if (post_pending_) {
@@ -631,28 +651,16 @@ private:
     }
 
     void flush_camera() {
-        if (!camera_) {
+        sync_shift(shift_held());
+        if (!camera_ || pending_motion_.empty()) {
             return;
         }
-        const auto pan = std::exchange(pending_pan_, {});
-        const auto orbit = std::exchange(pending_orbit_, {});
-        const auto zoom = std::exchange(pending_zoom_, 0);
-        if (pan.x == 0 && pan.y == 0 && orbit.x == 0 && orbit.y == 0 && zoom == 0) {
-            return;
-        }
+        const auto motion = pending_motion_.take();
         last_delivery_ = now();
         delivery_active_ = true;
-        if (pan.x != 0 || pan.y != 0 || zoom != 0) {
-            camera_command(cad::Drag::pan, pan, zoom);
-        }
-        if (orbit.x != 0 || orbit.y != 0) {
-            camera_command(cad::Drag::orbit, orbit, 0);
-        }
+        camera_command(motion.drag, motion.translation, motion.log_zoom);
         delivery_active_ = false;
-        if (pending_pan_.x != 0 || pending_pan_.y != 0 || pending_orbit_.x != 0 ||
-            pending_orbit_.y != 0 || pending_zoom_ != 0) {
-            queue_camera();
-        }
+        queue_camera();
     }
 
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
@@ -748,9 +756,7 @@ private:
         }
         engine_.cancel();
         backend_.cancel();
-        pending_pan_ = {};
-        pending_orbit_ = {};
-        pending_zoom_ = 0;
+        pending_motion_.clear();
         cancelled_ = true;
         raw_owned_ = false;
     }
@@ -775,9 +781,11 @@ private:
             return pointer(message, GET_POINTERID_WPARAM(wp));
         case WM_TIMER:
             if (wp == delivery_tick_id) {
-                KillTimer(window_, delivery_tick_id);
-                delivery_timer_ = false;
-                queue_camera();
+                if (delivery_timer_) {
+                    KillTimer(window_, delivery_tick_id);
+                    delivery_timer_ = false;
+                    queue_camera();
+                }
                 return true;
             }
             if (wp == sample_tick_id) {
@@ -792,6 +800,7 @@ private:
                     (contact_active && time - last_input_ > 150'000)) {
                     cancel_motion();
                 } else if (!contact_active) {
+                    sync_shift(shift_held());
                     const auto motion = engine_.advance(time);
                     if (motion.inertial) {
                         output(motion);
@@ -865,9 +874,7 @@ private:
     HHOOK queue_hook_{};
     CameraUpdate camera_{};
     POINT anchor_{};
-    cad::Vector pending_pan_{};
-    cad::Vector pending_orbit_{};
-    double pending_zoom_{};
+    cad::CameraMotion pending_motion_;
     cad::RawTouchpad raw_;
     HWND raw_window_{};
     HANDLE raw_device_{};

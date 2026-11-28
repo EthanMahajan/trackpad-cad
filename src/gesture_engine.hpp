@@ -41,6 +41,7 @@ struct GestureSettings {
     double smoothing_hz{14.0};     // Zero bypasses the filter.
     double smoothing_speed{7.0};
     double velocity_window{0.045}; // Time constant for release velocity.
+    bool exclusive_orbit{};        // Ignore separation while the orbit modifier is held.
 };
 
 struct Navigation {

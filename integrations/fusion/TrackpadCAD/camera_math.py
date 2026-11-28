@@ -42,11 +42,11 @@ def transform(eye, target, up, width, height, anchor, translation, orbit, log_zo
     right = up.cross(back).unit()
     up = back.cross(right)
     if orbit[0] or orbit[1]:
-        offset = rotate(offset, up, -orbit[0])
-        right = rotate(right, up, -orbit[0])
-        offset = rotate(offset, right, -orbit[1])
-        back = offset.unit()
-        up = back.cross(right)
+        angle = hypot(*orbit)
+        axis = (right * -orbit[1] + up * -orbit[0]) * (1 / angle)
+        offset = rotate(offset, axis, angle)
+        right = rotate(right, axis, angle)
+        up = offset.unit().cross(right)
 
     # Trackpad Y and viewport Y increase downwards, while camera up points up.
     world_pan = right * (-translation[0] * width) + up * (translation[1] * width)

@@ -1,3 +1,4 @@
+#include "camera_motion.hpp"
 #include "gesture_engine.hpp"
 
 #include <algorithm>
@@ -76,6 +77,33 @@ int main() {
     out = pinch.update(frame(24'000, .51, .33, .22));
     check(near(out.log_zoom, std::log(.22 / .24)), "Pinch contraction");
 
+    simultaneous.exclusive_orbit = true;
+    cad::GestureEngine isolated(simultaneous);
+    isolated.update(frame(0, .4, .3));
+    isolated.update(frame(8'000, .42, .3, .24));
+    check(quiet(isolated.update(frame(16'000, .42, .3, .24, true))), "Shift resets motion and pinch");
+    out = isolated.update(frame(24'000, .44, .33, .29, true));
+    check(out.drag == cad::Drag::orbit && near(out.translation.x, .02) && near(out.translation.y, .03) &&
+          near(out.log_zoom, 0), "Finger spacing changes cannot zoom during orbit");
+    check(quiet(isolated.update(frame(32'000, .44, .33, .29))), "Releasing Shift starts a new baseline");
+    check(isolated.update(frame(40'000, .44, .33, .25)).log_zoom < 0, "Pinch resumes after orbit");
+
+    cad::CameraMotion delivery;
+    delivery.add({cad::Drag::pan, {.03, .04}, .2});
+    delivery.add({cad::Drag::orbit, {.01, .02}, .1});
+    delivery.add({cad::Drag::orbit, {.02, -.01}, 0});
+    out = delivery.take();
+    check(out.drag == cad::Drag::orbit && near(out.translation.x, .03) && near(out.translation.y, .01) &&
+          near(out.log_zoom, 0) && delivery.empty(), "Delayed delivery across a mode change contains only orbit");
+    delivery.add({cad::Drag::orbit, {.01, .02}, 0});
+    delivery.add({cad::Drag::pan, {.03, .04}, -.1});
+    out = delivery.take();
+    check(out.drag == cad::Drag::pan && near(out.translation.x, .03) && near(out.translation.y, .04) &&
+          near(out.log_zoom, -.1), "Delayed delivery after Shift release contains only the new mode");
+    delivery.add({cad::Drag::pan, {.03, .04}, 0});
+    delivery.clear();
+    check(delivery.empty(), "Shift can discard pending motion before the next frame");
+
     auto dominant = settings();
     dominant.arbitration = cad::Arbitration::dominant;
     cad::GestureEngine locked(dominant);
@@ -89,6 +117,12 @@ int main() {
     check(adaptive.update(frame(24'000, .44, .3, .28)).log_zoom > 0, "Adaptive pinch takes over");
     check(quiet(adaptive.update(frame(32'000, .47, .33, .28))), "Adaptive pan transition rebases");
     check(adaptive.update(frame(40'000, .5, .36, .28)).translation.x > 0, "Adaptive pan resumes");
+    cad::GestureEngine diagonal(settings());
+    diagonal.update(frame(0, .4, .3, .14));
+    diagonal.update(frame(8'000, .41, .31, .14));
+    out = diagonal.update(frame(16'000, .42, .32, .15));
+    check(near(out.translation.x, .01) && near(out.translation.y, .01) && near(out.log_zoom, 0),
+          "A small spread during a diagonal drag stays in pan, even with close fingers");
 
     auto accelerated = settings();
     accelerated.pan.curve = cad::Curve::accelerated;
