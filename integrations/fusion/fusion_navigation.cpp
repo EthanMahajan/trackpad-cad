@@ -1,4 +1,5 @@
 #include "navigation_backend.hpp"
+#include "raw_touchpad.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -16,6 +17,7 @@ namespace {
 constexpr UINT_PTR subclass_id = 0x544344;
 constexpr UINT_PTR tick_id = 0x544345;
 constexpr UINT_PTR sample_tick_id = 0x544346;
+constexpr UINT_PTR delivery_tick_id = 0x544347;
 constexpr int emergency_id = 0x5443;
 constexpr int sample_id = 0x5444;
 constexpr auto touchpad = static_cast<POINTER_INPUT_TYPE>(5);
@@ -75,6 +77,15 @@ struct Counters {
     std::uint64_t frame_query_failures{};
     std::uint64_t frame_query_error{};
     std::uint64_t interrupted_streams{};
+    std::uint64_t raw_available{};
+    std::uint64_t raw_frames{};
+    std::uint64_t raw_gestures{};
+    std::uint64_t pan_updates{};
+    std::uint64_t orbit_updates{};
+    std::uint64_t zoom_updates{};
+    std::uint64_t shift_frames{};
+    std::uint64_t camera_queue_peak_microseconds{};
+    std::uint64_t camera_total_microseconds{};
 };
 
 // Deliver Fusion's native mouse conventions to the same in-process window. The
@@ -206,6 +217,10 @@ public:
         if (!register_thread_ || !get_frame_) {
             return ERROR_PROC_NOT_FOUND;
         }
+        motion_message_ = RegisterWindowMessageW(L"TrackpadCAD.FlushNavigation.1");
+        if (!motion_message_) {
+            return GetLastError();
+        }
         if (!SetWindowSubclass(window_, dispatch, subclass_id, reinterpret_cast<DWORD_PTR>(this))) {
             return ERROR_NOT_SUPPORTED;
         }
@@ -228,12 +243,14 @@ public:
         if (!queue_hook_) {
             return GetLastError();
         }
+        attach_raw();
         return ERROR_SUCCESS;
     }
 
     void detach() {
         stop_sample();
         cancel_motion();
+        detach_raw();
         if (queue_hook_) {
             UnhookWindowsHookEx(queue_hook_);
             queue_hook_ = nullptr;
@@ -269,6 +286,143 @@ public:
     Counters counters() const { return counters_; }
 
 private:
+    static constexpr auto raw_class = L"TrackpadCADFusionRawInput";
+
+    static std::vector<RAWINPUTDEVICE> registrations() {
+        UINT count{};
+        if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1) || count == 0) {
+            return {};
+        }
+        std::vector<RAWINPUTDEVICE> list(count);
+        const auto found = GetRegisteredRawInputDevices(list.data(), &count, sizeof(RAWINPUTDEVICE));
+        if (found != UINT(-1) && found <= list.size()) {
+            list.resize(found);
+        }
+        return list;
+    }
+
+    void attach_raw() {
+        const auto list = registrations();
+        if (std::any_of(list.begin(), list.end(), [](const auto& entry) {
+            return entry.usUsagePage == 0x0d && (entry.usUsage == 0x05 || (entry.dwFlags & RIDEV_PAGEONLY));
+        })) {
+            return;
+        }
+        WNDCLASSW type{};
+        type.hInstance = GetModuleHandleW(nullptr);
+        type.lpszClassName = raw_class;
+        type.lpfnWndProc = process_raw_message;
+        if (!RegisterClassW(&type)) {
+            return;
+        }
+        raw_class_registered_ = true;
+        raw_window_ = CreateWindowW(raw_class, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, type.hInstance, this);
+        if (raw_window_ && raw_.start(raw_window_)) {
+            counters_.raw_available = 1;
+        }
+    }
+
+    void detach_raw() {
+        if (raw_window_) {
+            if (counters_.raw_available && raw_registration_is_current()) {
+                const RAWINPUTDEVICE removal{0x0d, 0x05, RIDEV_REMOVE, nullptr};
+                RegisterRawInputDevices(&removal, 1, sizeof(removal));
+            }
+            DestroyWindow(raw_window_);
+            raw_window_ = nullptr;
+        }
+        if (raw_class_registered_) {
+            UnregisterClassW(raw_class, GetModuleHandleW(nullptr));
+            raw_class_registered_ = false;
+        }
+    }
+
+    bool raw_registration_is_current() const {
+        UINT count = 32;
+        std::array<RAWINPUTDEVICE, 32> list{};
+        const auto found = GetRegisteredRawInputDevices(list.data(), &count, sizeof(RAWINPUTDEVICE));
+        if (found == UINT(-1) || found > list.size()) {
+            return false;
+        }
+        return std::any_of(list.begin(), list.begin() + found, [&](const auto& entry) {
+            return entry.usUsagePage == 0x0d && entry.usUsage == 0x05 && entry.hwndTarget == raw_window_;
+        });
+    }
+
+    static LRESULT CALLBACK process_raw_message(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto* self = reinterpret_cast<Receiver*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && message == WM_INPUT) {
+            self->raw_.receive(reinterpret_cast<HRAWINPUT>(lp), self,
+                [](void* receiver, HANDLE device, const cad::Frame& frame) {
+                    static_cast<Receiver*>(receiver)->contact_frame(device, frame);
+                });
+        } else if (self && message == WM_INPUT_DEVICE_CHANGE) {
+            const auto device = reinterpret_cast<HANDLE>(lp);
+            self->raw_.device_change(wp, device);
+            if (wp == GIDC_REMOVAL && device == self->raw_device_) {
+                self->cancel_motion();
+                self->raw_device_ = nullptr;
+            }
+        }
+        return DefWindowProcW(hwnd, message, wp, lp);
+    }
+
+    void contact_frame(HANDLE device, const cad::Frame& frame) {
+        if (sample_device_ || pointer_drives_motion_) {
+            return;
+        }
+        if (device != raw_device_) {
+            cancel_motion();
+            raw_device_ = device;
+        }
+        std::size_t down{};
+        for (std::size_t i = 0; i < frame.count; ++i) {
+            down += frame.contacts[i].down;
+        }
+        if (!raw_owned_ && down == 2 && raw_contacts_ != 2) {
+            POINT cursor{};
+            raw_owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
+            if (raw_owned_) {
+                ++counters_.raw_gestures;
+                anchor_ = cursor;
+                backend_.anchor(cursor, area_);
+            }
+        }
+        raw_contacts_ = down;
+        if (!raw_owned_) {
+            if (down) {
+                engine_.cancel();
+            }
+            return;
+        }
+        if (!in_view(anchor_)) {
+            cancel_motion();
+            return;
+        }
+        ++counters_.raw_frames;
+        counters_.shift_frames += frame.shift;
+        last_input_ = frame.microseconds;
+        if (down != 2 || frame.shift != last_shift_) {
+            backend_.finish();
+            last_shift_ = frame.shift;
+        }
+        output(engine_.update(frame));
+        if (down == 0) {
+            raw_owned_ = false;
+        }
+        ensure_timer();
+    }
+
+    void ensure_timer() {
+        if (!ticking_) {
+            ticking_ = SetTimer(window_, tick_id, 9, nullptr) != 0;
+        }
+    }
+
     static LRESULT CALLBACK observe_queue(int code, WPARAM wp, LPARAM lp) {
         if (code == HC_ACTION && wp == PM_REMOVE && listener_) {
             auto& event = *reinterpret_cast<MSG*>(lp);
@@ -353,11 +507,14 @@ private:
             owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
             cancelled_ = false;
             if (owned_) {
-                cancel_motion();
-                cancelled_ = false;
+                pointer_drives_motion_ = !counters_.raw_available || sample_device_;
+                if (pointer_drives_motion_) {
+                    cancel_motion();
+                    cancelled_ = false;
+                    anchor_ = cursor;
+                    backend_.anchor(cursor, area_);
+                }
                 ++counters_.claimed_gestures;
-                anchor_ = cursor;
-                backend_.anchor(cursor, area_);
                 last_frame_.reset();
             }
         }
@@ -367,7 +524,7 @@ private:
             held_[held_count_++] = id;
         }
         const bool consume = owned_;
-        if (consume && !cancelled_) {
+        if (consume && pointer_drives_motion_ && !cancelled_) {
             if (!in_view(anchor_)) {
                 ++counters_.interrupted_streams;
                 cancel_motion();
@@ -385,12 +542,13 @@ private:
             }
             if (held_count_ == 0) {
                 owned_ = false;
-                backend_.finish();
-                if (!cancelled_) {
+                if (pointer_drives_motion_ && !cancelled_) {
+                    backend_.finish();
                     cad::Frame release;
                     release.microseconds = now();
                     engine_.update(release);
                 }
+                pointer_drives_motion_ = false;
             }
         }
         return consume;
@@ -433,9 +591,7 @@ private:
             last_shift_ = frame.shift;
         }
         output(engine_.update(frame));
-        if (!ticking_) {
-            ticking_ = SetTimer(window_, tick_id, 9, nullptr) != 0;
-        }
+        ensure_timer();
     }
 
     void output(const cad::Navigation& motion) {
@@ -449,6 +605,29 @@ private:
             total.y += motion.translation.y;
         }
         pending_zoom_ += motion.log_zoom;
+        if (motion.translation.x != 0 || motion.translation.y != 0 || motion.log_zoom != 0) {
+            queue_camera();
+        }
+    }
+
+    void queue_camera() {
+        if (post_pending_ || delivery_timer_ || delivery_active_) {
+            return;
+        }
+        const auto time = now();
+        constexpr std::uint64_t minimum_interval = 11'000;
+        const auto since_delivery = time - last_delivery_;
+        if (since_delivery < minimum_interval) {
+            const auto delay = static_cast<UINT>((minimum_interval - since_delivery + 999) / 1000);
+            delivery_timer_ = SetTimer(window_, delivery_tick_id, delay, nullptr) != 0;
+            if (delivery_timer_) {
+                return;
+            }
+        }
+        post_pending_ = PostMessageW(window_, motion_message_, reinterpret_cast<WPARAM>(this), 0) != 0;
+        if (post_pending_) {
+            posted_at_ = time;
+        }
     }
 
     void flush_camera() {
@@ -458,20 +637,35 @@ private:
         const auto pan = std::exchange(pending_pan_, {});
         const auto orbit = std::exchange(pending_orbit_, {});
         const auto zoom = std::exchange(pending_zoom_, 0);
+        if (pan.x == 0 && pan.y == 0 && orbit.x == 0 && orbit.y == 0 && zoom == 0) {
+            return;
+        }
+        last_delivery_ = now();
+        delivery_active_ = true;
         if (pan.x != 0 || pan.y != 0 || zoom != 0) {
             camera_command(cad::Drag::pan, pan, zoom);
         }
         if (orbit.x != 0 || orbit.y != 0) {
             camera_command(cad::Drag::orbit, orbit, 0);
         }
+        delivery_active_ = false;
+        if (pending_pan_.x != 0 || pending_pan_.y != 0 || pending_orbit_.x != 0 ||
+            pending_orbit_.y != 0 || pending_zoom_ != 0) {
+            queue_camera();
+        }
     }
 
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
         const auto start = now();
         const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, anchor_.x, anchor_.y);
-        counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, now() - start);
+        const auto elapsed = now() - start;
+        counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, elapsed);
+        counters_.camera_total_microseconds += elapsed;
         if (applied) {
             ++counters_.camera_updates;
+            counters_.pan_updates += drag == cad::Drag::pan && (motion.x != 0 || motion.y != 0);
+            counters_.orbit_updates += drag == cad::Drag::orbit && (motion.x != 0 || motion.y != 0);
+            counters_.zoom_updates += zoom != 0;
         } else {
             ++counters_.camera_failures;
             cancel_motion();
@@ -548,21 +742,44 @@ private:
             KillTimer(window_, tick_id);
             ticking_ = false;
         }
+        if (delivery_timer_) {
+            KillTimer(window_, delivery_tick_id);
+            delivery_timer_ = false;
+        }
         engine_.cancel();
         backend_.cancel();
         pending_pan_ = {};
         pending_orbit_ = {};
         pending_zoom_ = 0;
         cancelled_ = true;
+        raw_owned_ = false;
     }
 
     bool handle(UINT message, WPARAM wp) {
+        if (message == motion_message_ && wp == reinterpret_cast<WPARAM>(this)) {
+            post_pending_ = false;
+            counters_.camera_queue_peak_microseconds = std::max(
+                counters_.camera_queue_peak_microseconds, now() - posted_at_);
+            POINT cursor{};
+            if (GetCursorPos(&cursor) && in_view(cursor)) {
+                flush_camera();
+            } else {
+                cancel_motion();
+            }
+            return true;
+        }
         switch (message) {
         case WM_POINTERDOWN:
         case WM_POINTERUPDATE:
         case WM_POINTERUP:
             return pointer(message, GET_POINTERID_WPARAM(wp));
         case WM_TIMER:
+            if (wp == delivery_tick_id) {
+                KillTimer(window_, delivery_tick_id);
+                delivery_timer_ = false;
+                queue_camera();
+                return true;
+            }
             if (wp == sample_tick_id) {
                 sample_frame();
                 return true;
@@ -570,20 +787,17 @@ private:
             if (wp == tick_id) {
                 POINT cursor{};
                 const auto time = now();
+                const bool contact_active = raw_owned_ || (pointer_drives_motion_ && held_count_ != 0);
                 if (!GetCursorPos(&cursor) || !in_view(cursor) || time - last_input_ > 2'000'000 ||
-                    (held_count_ != 0 && time - last_input_ > 150'000)) {
+                    (contact_active && time - last_input_ > 150'000)) {
                     cancel_motion();
-                } else if (held_count_ == 0) {
+                } else if (!contact_active) {
                     const auto motion = engine_.advance(time);
                     if (motion.inertial) {
                         output(motion);
-                        flush_camera();
-                    } else {
-                        flush_camera();
+                    } else if (!post_pending_ && !delivery_timer_) {
                         cancel_motion();
                     }
-                } else {
-                    flush_camera();
                 }
                 return true;
             }
@@ -607,11 +821,14 @@ private:
             cancel_motion();
             break;
         case WM_POINTERCAPTURECHANGED:
-            cancel_motion();
+            if (pointer_drives_motion_) {
+                cancel_motion();
+            }
             held_count_ = 0;
             owned_ = false;
             break;
         case WM_SIZE:
+        case WM_MOVE:
         case WM_DPICHANGED:
         case WM_NCDESTROY:
             detach();
@@ -634,6 +851,7 @@ private:
     std::uint64_t last_input_{};
     bool last_shift_{};
     bool owned_{};
+    bool pointer_drives_motion_{};
     bool cancelled_{};
     bool ticking_{};
     bool hotkey_{};
@@ -650,6 +868,18 @@ private:
     cad::Vector pending_pan_{};
     cad::Vector pending_orbit_{};
     double pending_zoom_{};
+    cad::RawTouchpad raw_;
+    HWND raw_window_{};
+    HANDLE raw_device_{};
+    std::size_t raw_contacts_{};
+    bool raw_class_registered_{};
+    bool raw_owned_{};
+    UINT motion_message_{};
+    std::uint64_t posted_at_{};
+    std::uint64_t last_delivery_{};
+    bool post_pending_{};
+    bool delivery_timer_{};
+    bool delivery_active_{};
     Counters counters_;
 };
 

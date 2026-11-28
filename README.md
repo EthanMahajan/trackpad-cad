@@ -48,7 +48,7 @@ Replay reports accumulated pan, orbit, and zoom travel and CPU time per frame. `
 
 Edit the installed `profile.json` while the bridge is disabled. Turning it back on reloads the file. The default `camera` backend applies smooth, proportional zoom around the cursor's projection onto the camera-target plane. Orbit rotates freely around the camera target. The `native` backend uses Fusion mouse controls and Fusion's pivot preferences. In that backend, pan/orbit gains are pixels per approximately 100 mm of touchpad travel and the zoom gain is detents per unit change in log finger separation. Set `smoothing_hz` to zero to disable filtering. Inertia is independently switchable and defaults off.
 
-Set `diagnostics` to true to write aggregate pointer and camera counters to `navigation-diagnostics.json` inside the installed add-in folder. The add-in records no contact positions in this file. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe. Disable the bridge through its toolbar toggle or stop the add-in to capture final counts.
+Set `diagnostics` to true to capture aggregate pointer, camera readback and viewport refresh counters. The add-in saves them to `navigation-diagnostics.json` inside the installed add-in folder when toggled or stopped. The file contains no contact positions. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe.
 
 | Target | State |
 | --- | --- |
@@ -57,7 +57,7 @@ Set `diagnostics` to true to write aggregate pointer and camera counters to `nav
 | SolidWorks, Onshape | Input conventions investigated. No backend enabled. |
 | FreeCAD, SolidCraft | Future integrations. |
 
-The bridge targets the center of the Design canvas. Native mouse messages stay inside Fusion. The native backend interleaves drag and wheel output and accumulates fractions between whole wheel detents. Geometry-based and last-selection pivots are unavailable. The application has no driver, system-wide input filter, or startup registration.
+The bridge targets the center of the Design canvas. It prefers raw physical contacts for movement and uses Windows pointer messages to consume duplicate native gestures. If Fusion already owns the Raw Input registration, the bridge leaves it in place and uses the pointer stream for movement. Native mouse messages stay inside Fusion. The native backend interleaves drag and wheel output and accumulates fractions between whole wheel detents. Geometry-based and last-selection pivots are unavailable. The application has no driver, system-wide input filter, or startup registration.
 
 ## Backend development
 

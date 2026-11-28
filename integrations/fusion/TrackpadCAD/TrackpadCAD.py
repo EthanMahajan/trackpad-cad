@@ -4,7 +4,6 @@ import ctypes
 import json
 import math
 from pathlib import Path
-import time
 import traceback
 from ctypes import wintypes
 
@@ -21,8 +20,9 @@ _control = None
 _definition = None
 _execute = None
 _camera_options = None
-_last_diagnostics = 0.0
 _diagnostics = False
+_readback_changes = 0
+_refresh_count = 0
 
 CameraUpdate = ctypes.CFUNCTYPE(wintypes.BOOL, ctypes.c_int, ctypes.c_double, ctypes.c_double,
                                ctypes.c_double, wintypes.LONG, wintypes.LONG)
@@ -33,7 +33,9 @@ class Counters(ctypes.Structure):
         'pointer_messages', 'accepted_frames', 'claimed_gestures', 'camera_updates', 'camera_failures',
         'down_messages', 'out_of_bounds', 'other_window', 'modal_or_mouse', 'synthetic_frames',
         'synthetic_error', 'camera_peak_microseconds', 'queued_pointers', 'frame_query_failures',
-        'frame_query_error', 'interrupted_streams')]
+        'frame_query_error', 'interrupted_streams', 'raw_available', 'raw_frames', 'raw_gestures',
+        'pan_updates', 'orbit_updates', 'zoom_updates', 'shift_frames', 'camera_queue_peak_microseconds',
+        'camera_total_microseconds')]
 
 
 class Profile(ctypes.Structure):
@@ -74,18 +76,15 @@ def read_profile():
     return profile, backend, gains, data.get('diagnostics') is True
 
 
-def report_diagnostics(force=False):
-    global _last_diagnostics
+def report_diagnostics():
     if not _diagnostics or _native is None:
         return
-    current = time.monotonic()
-    if not force and current - _last_diagnostics < .5:
-        return
-    _last_diagnostics = current
     counts = Counters()
     _native.cad_counters(ctypes.byref(counts))
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
     values['active'] = bool(_native.cad_active())
+    values['camera_readback_changes'] = _readback_changes
+    values['viewport_refreshes'] = _refresh_count
     try:
         path = HERE / 'navigation-diagnostics.json'
         temporary = path.with_suffix('.tmp')
@@ -101,6 +100,7 @@ def xyz(point):
 
 @CameraUpdate
 def update_camera(drag, dx, dy, log_zoom, x, y):
+    global _readback_changes, _refresh_count
     app = adsk.core.Application.get()
     try:
         viewport = app.activeViewport
@@ -108,12 +108,14 @@ def update_camera(drag, dx, dy, log_zoom, x, y):
             return False
         camera = viewport.camera
         eye, target, up = xyz(camera.eye), xyz(camera.target), xyz(camera.upVector)
+        old_eye, old_target = eye, target
         ortho, width, height = camera.getExtents()
         if not ortho:
             height = 2 * math.hypot(*(eye - target)) * math.tan(camera.perspectiveAngle / 2)
             width = height * viewport.width / viewport.height
         if not (0 < width < 1e12 and 0 < height < 1e12):
             return False
+        old_extents = (width, height)
         pan_gain, orbit_gain, zoom_gain = _camera_options
         anchor = viewport.screenToView(adsk.core.Point2D.create(x, y)) if log_zoom else None
         offset = (anchor.x / viewport.width - .5, anchor.y / viewport.height - .5) if anchor else (0, 0)
@@ -129,8 +131,14 @@ def update_camera(drag, dx, dy, log_zoom, x, y):
         if ortho and log_zoom and not camera.setExtents(width, height):
             return False
         viewport.camera = camera
-        report_diagnostics()
-        return True
+        refreshed = viewport.refresh()
+        if _diagnostics:
+            _refresh_count += int(refreshed)
+            current = viewport.camera
+            if (xyz(current.eye) != old_eye or xyz(current.target) != old_target or
+                    (ortho and log_zoom and current.getExtents()[1:] != old_extents)):
+                _readback_changes += 1
+        return refreshed
     except Exception:
         app.log('Trackpad CAD camera update failed.\n' + traceback.format_exc())
         return False
@@ -143,9 +151,9 @@ def bind(event, handler):
 
 
 def toggle():
-    global _camera_options, _diagnostics
+    global _camera_options, _diagnostics, _readback_changes, _refresh_count
     app = adsk.core.Application.get()
-    report_diagnostics(force=True)
+    report_diagnostics()
     if _native.cad_active():
         _native.cad_detach()
         app.log('Trackpad CAD disabled.')
@@ -154,11 +162,12 @@ def toggle():
     if viewport is None or viewport.width < 200 or viewport.height < 200:
         raise RuntimeError('Open a Design viewport before enabling Trackpad CAD.')
     profile, backend, _camera_options, _diagnostics = read_profile()
+    _readback_changes = _refresh_count = 0
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
     if result:
         raise RuntimeError(f'Could not attach to the Fusion viewport. Windows error {result}.')
-    report_diagnostics(force=True)
+    report_diagnostics()
     app.log(f'Trackpad CAD enabled ({backend}) in the central Fusion viewport. Ctrl+Alt+F12 disables it.')
 
 
@@ -186,7 +195,7 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-ptp.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-live.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []
@@ -214,7 +223,7 @@ def run(context):
 def stop(context):
     global _native, _definition, _control, _execute
     if _native is not None and hasattr(_native, 'cad_detach'):
-        report_diagnostics(force=True)
+        report_diagnostics()
         _native.cad_detach()
     while _bindings:
         event, handler = _bindings.pop()
