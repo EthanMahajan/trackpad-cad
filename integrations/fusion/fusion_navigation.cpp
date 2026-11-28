@@ -22,7 +22,9 @@ constexpr UINT_PTR delivery_tick_id = 0x544347;
 constexpr int emergency_id = 0x5443;
 constexpr int sample_id = 0x5444;
 constexpr int pinch_sample_id = 0x5445;
+constexpr int orbit_sample_id = 0x5446;
 constexpr auto touchpad = static_cast<POINTER_INPUT_TYPE>(5);
+enum class Sample { pan, pinch, orbit };
 using Clock = std::chrono::steady_clock;
 using RegisterThread = BOOL (WINAPI*)(BOOL);
 using GetTouchpadFrame = BOOL (WINAPI*)(UINT32, UINT32*, POINTER_TOUCH_INFO*);
@@ -97,6 +99,8 @@ struct Counters {
     std::uint64_t camera_updates_over_17ms{};
     std::uint64_t camera_updates_over_33ms{};
     std::uint64_t raw_decode_peak_microseconds{};
+    std::uint64_t command_boundaries{};
+    std::uint64_t owned_foreground_updates{};
 };
 
 // Deliver Fusion's native mouse conventions to the same in-process window. The
@@ -246,6 +250,7 @@ public:
         if (diagnostics_) {
             sample_hotkey_ = RegisterHotKey(window_, sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11);
             pinch_sample_hotkey_ = RegisterHotKey(window_, pinch_sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10);
+            orbit_sample_hotkey_ = RegisterHotKey(window_, orbit_sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F9);
         }
         // Thread registration is reference-counted, so disabling the bridge
         // restores Fusion's prior registration even if it already used the API.
@@ -289,6 +294,10 @@ public:
             UnregisterHotKey(window_, pinch_sample_id);
             pinch_sample_hotkey_ = false;
         }
+        if (orbit_sample_hotkey_) {
+            UnregisterHotKey(window_, orbit_sample_id);
+            orbit_sample_hotkey_ = false;
+        }
         for (auto& target : targets_) {
             if (target) {
                 RemoveWindowSubclass(target, dispatch, subclass_id);
@@ -302,6 +311,21 @@ public:
     }
 
     HWND window() const { return subclassed_ ? window_ : nullptr; }
+
+    void command_boundary() {
+        if (!subclassed_ || !camera_) {
+            return;
+        }
+        ++counters_.command_boundaries;
+        cancel_motion();
+        raw_contacts_ = 0;
+        // Keep consuming the old pointer sequence, but let the next DOWN
+        // reacquire even if Fusion discarded the old sequence's UP messages.
+        restart_pointer_on_down_ = true;
+        pointer_drives_motion_ = false;
+        next_delivery_ = 0;
+    }
+
     Counters counters() const {
         auto snapshot = counters_;
         snapshot.raw_decode_peak_microseconds = raw_.stats().peak_microseconds;
@@ -511,9 +535,8 @@ private:
                 return DefSubclassProc(window, message, wp, lp);
             }
         }
-        if (message == WM_KILLFOCUS &&
-            GetAncestor(reinterpret_cast<HWND>(wp), GA_ROOT) == receiver.window_) {
-            // Focus can move between Fusion's canvas layers during a gesture.
+        if (message == WM_KILLFOCUS && receiver.owns_focus(reinterpret_cast<HWND>(wp))) {
+            // Focus can move between the canvas and a feature's tool window.
             return DefSubclassProc(window, message, wp, lp);
         }
         if (!receiver.backend_.emitting() && receiver.handle(message, wp)) {
@@ -533,12 +556,22 @@ private:
         }
     }
 
+    bool owns_focus(HWND window) const {
+        return window && (window == window_ ||
+            (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId() &&
+             GetAncestor(window, GA_ROOTOWNER) == window_));
+    }
+
     bool in_view(POINT screen, bool check_start = false) {
         if (!PtInRect(&area_, screen)) {
             counters_.out_of_bounds += check_start;
             return false;
         }
-        if (GetForegroundWindow() != window_ || GetAncestor(WindowFromPoint(screen), GA_ROOT) != window_) {
+        const auto foreground = GetForegroundWindow();
+        // A Fusion-owned feature palette can have focus while the enabled
+        // design canvas remains interactive. The hit must still be in the
+        // design window itself, so the palette keeps its own scroll input.
+        if (!owns_focus(foreground) || GetAncestor(WindowFromPoint(screen), GA_ROOT) != window_) {
             counters_.other_window += check_start;
             return false;
         }
@@ -547,7 +580,7 @@ private:
         const bool allowed = IsWindowEnabled(window_) &&
             GetGUIThreadInfo(GetCurrentThreadId(), &context) &&
             !(context.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) &&
-            !(GetKeyState(VK_LBUTTON) & 0x8000) && !(GetKeyState(VK_RBUTTON) & 0x8000) &&
+            !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000) &&
             (!check_start || (!(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)));
         counters_.modal_or_mouse += check_start && !allowed;
         return allowed;
@@ -556,7 +589,7 @@ private:
     bool gesture_still_active() {
         // The camera path rechecks the full hit test just before applying motion.
         // Avoid calling WindowFromPoint and querying GUI state for every HID sample.
-        return camera_ ? GetForegroundWindow() == window_ : in_view(anchor_);
+        return camera_ ? owns_focus(GetForegroundWindow()) : in_view(anchor_);
     }
 
     bool pointer(UINT message, UINT32 id) {
@@ -566,6 +599,10 @@ private:
         }
         ++counters_.pointer_messages;
         counters_.down_messages += message == WM_POINTERDOWN;
+        if (message == WM_POINTERDOWN && restart_pointer_on_down_) {
+            held_count_ = 0;
+            restart_pointer_on_down_ = false;
+        }
         if (message == WM_POINTERDOWN && held_count_ == 0) {
             POINT cursor{};
             owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
@@ -639,7 +676,7 @@ private:
         ++counters_.accepted_frames;
         cad::Frame frame;
         frame.microseconds = now();
-        frame.shift = shift_held();
+        frame.shift = navigation_shift();
         frame.count = count;
         std::size_t down{};
         for (std::size_t i = 0; i < frame.count; ++i) {
@@ -717,7 +754,7 @@ private:
     }
 
     void flush_camera() {
-        sync_shift(shift_held());
+        sync_shift(navigation_shift());
         drop_stale_camera_motion(now());
         if (!camera_ || pending_motion_.empty()) {
             return;
@@ -731,6 +768,8 @@ private:
 
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
         const auto start = now();
+        const auto command_boundary = counters_.command_boundaries;
+        const bool owned_tool = diagnostics_ && GetForegroundWindow() != window_;
         const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, canvas_, anchor_.x, anchor_.y);
         const auto finished = now();
         const auto elapsed = finished - start;
@@ -739,9 +778,12 @@ private:
         counters_.camera_updates_over_17ms += elapsed >= 16'667;
         counters_.camera_updates_over_33ms += elapsed >= 33'333;
         if (applied) {
-            camera_cost_ = camera_cost_ == 0 ? elapsed : (3 * camera_cost_ + elapsed) / 4;
-            next_delivery_ = cad::camera_deadline(finished, elapsed, camera_cost_);
+            if (command_boundary == counters_.command_boundaries) {
+                camera_cost_ = camera_cost_ == 0 ? elapsed : (3 * camera_cost_ + elapsed) / 4;
+                next_delivery_ = cad::camera_deadline(finished, elapsed, camera_cost_);
+            }
             ++counters_.camera_updates;
+            counters_.owned_foreground_updates += owned_tool;
             counters_.pan_updates += drag == cad::Drag::pan && (motion.x != 0 || motion.y != 0);
             counters_.orbit_updates += drag == cad::Drag::orbit && (motion.x != 0 || motion.y != 0);
             counters_.zoom_updates += zoom != 0;
@@ -751,7 +793,11 @@ private:
         }
     }
 
-    void start_sample(bool pinch) {
+    bool navigation_shift() const {
+        return sample_device_ ? sample_ == Sample::orbit : shift_held();
+    }
+
+    void start_sample(Sample sample) {
         POINT cursor{};
         if (sample_device_ || !GetCursorPos(&cursor) || !in_view(cursor)) {
             counters_.synthetic_error = ERROR_INVALID_WINDOW_HANDLE;
@@ -764,7 +810,7 @@ private:
             counters_.synthetic_error = create ? GetLastError() : ERROR_PROC_NOT_FOUND;
             return;
         }
-        pinch_sample_ = pinch;
+        sample_ = sample;
         sample_phase_ = -8;  // Let the test shortcut's modifiers return to their up state.
         if (!SetTimer(window_, sample_tick_id, 12, nullptr)) {
             counters_.synthetic_error = GetLastError();
@@ -783,6 +829,14 @@ private:
         if (step < 0) {
             return;
         }
+        if (step > last) {
+            // Leave the device alive long enough to deliver the lift and
+            // present the tail of the final coalesced update.
+            if (step == last + 5) {
+                stop_sample();
+            }
+            return;
+        }
         std::array<POINTER_TYPE_INFO, 2> points{};
         for (std::size_t i = 0; i < points.size(); ++i) {
             auto& point = points[i];
@@ -795,7 +849,7 @@ private:
                 info.pointerFlags |= POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE;
             }
             info.dwTime = static_cast<DWORD>(1 + step * 12);
-            if (pinch_sample_) {
+            if (sample_ == Sample::pinch) {
                 info.ptHimetricLocation = {5'000 + (i == 0 ? -1 : 1) * (1'100 + 32 * step), 2'800};
             } else {
                 info.ptHimetricLocation = {2'500 + static_cast<LONG>(i) * 2'200 + 65 * step,
@@ -806,9 +860,6 @@ private:
             ++counters_.synthetic_frames;
         } else {
             counters_.synthetic_error = GetLastError();
-            stop_sample();
-        }
-        if (step == last) {
             stop_sample();
         }
     }
@@ -876,7 +927,7 @@ private:
                     (contact_active && time - last_input_ > 150'000)) {
                     cancel_motion();
                 } else if (!contact_active) {
-                    sync_shift(shift_held());
+                    sync_shift(navigation_shift());
                     const auto motion = engine_.advance(time);
                     if (motion.inertial) {
                         output(motion);
@@ -889,7 +940,11 @@ private:
             break;
         case WM_HOTKEY:
             if (wp == sample_id || wp == pinch_sample_id) {
-                start_sample(wp == pinch_sample_id);
+                start_sample(wp == pinch_sample_id ? Sample::pinch : Sample::pan);
+                return true;
+            }
+            if (wp == orbit_sample_id) {
+                start_sample(Sample::orbit);
                 return true;
             }
             if (wp == emergency_id) {
@@ -943,6 +998,7 @@ private:
     bool last_shift_{};
     bool owned_{};
     bool pointer_drives_motion_{};
+    bool restart_pointer_on_down_{};
     bool cancelled_{};
     bool ticking_{};
     bool hotkey_{};
@@ -951,7 +1007,8 @@ private:
     bool diagnostics_{};
     bool sample_hotkey_{};
     bool pinch_sample_hotkey_{};
-    bool pinch_sample_{};
+    bool orbit_sample_hotkey_{};
+    Sample sample_{};
     HSYNTHETICPOINTERDEVICE sample_device_{};
     int sample_phase_{};
     inline static Receiver* listener_{};
@@ -1038,6 +1095,15 @@ extern "C" __declspec(dllexport) void cad_detach() noexcept {
 
 extern "C" __declspec(dllexport) BOOL cad_active() noexcept {
     return receiver && (*receiver)->window();
+}
+
+extern "C" __declspec(dllexport) void cad_command_boundary() noexcept {
+    if (receiver) {
+        // Cancelling the native backend can synchronously dispatch a window
+        // message, so retain the receiver for the whole transition.
+        const auto active = *receiver;
+        active->command_boundary();
+    }
 }
 
 extern "C" __declspec(dllexport) void cad_counters(Counters* counters) noexcept {

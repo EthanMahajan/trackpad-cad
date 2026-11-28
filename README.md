@@ -48,9 +48,11 @@ Replay reports accumulated pan, orbit, and zoom travel and CPU time per frame. `
 
 Open **Utilities → Add-Ins → Trackpad CAD Settings** to choose **Constrained** or **Free** orbit, set **Zoom target** to **Mouse pointer** or **View center**, and adjust pan, orbit, and zoom sensitivity for the camera backend. Each sensitivity is shown as a percentage of its default. **OK** applies and saves the settings immediately. Constrained orbit keeps the scene upright using Fusion’s Y-up or Z-up preference. Shift exclusively orbits around the camera target. Releasing Shift restores pan and pinch.
 
+During a modeling preview such as Chamfer or Fillet, keep the pointer over the canvas to navigate while the feature palette stays open. Gestures over the palette go to Fusion.
+
 For advanced settings, edit the installed `profile.json` while the bridge is disabled. Turning it back on reloads the file. Set any of `invert_pan_x`, `invert_pan_y`, `invert_orbit_x` or `invert_orbit_y` to `true` to reverse just that axis. The `native` backend uses Fusion mouse controls and Fusion's orbit and pivot preferences. Its pan/orbit gains are pixels per approximately 100 mm of touchpad travel and the zoom gain is detents per unit change in log finger separation. Set `smoothing_hz` to zero to disable filtering. Inertia is independently switchable and defaults off.
 
-Set `diagnostics` to true to capture aggregate pointer, camera timing, readback, and cursor zoom drift counters. The add-in saves them to `navigation-diagnostics.json` inside the installed add-in folder when toggled or stopped. The file contains no contact positions. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe and **Ctrl+Alt+F10** sends one synthetic pinch.
+Set `diagnostics` to true to capture aggregate pointer, camera timing, readback, command transition, and cursor zoom drift counters. The add-in saves them to `navigation-diagnostics.json` inside the installed add-in folder when toggled or stopped. The file contains no contact positions. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal pan, **Ctrl+Alt+F10** sends one synthetic pinch, and **Ctrl+Alt+F9** sends one synthetic orbit.
 
 | Target | State |
 | --- | --- |

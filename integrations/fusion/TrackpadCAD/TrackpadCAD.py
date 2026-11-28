@@ -57,7 +57,8 @@ class Counters(ctypes.Structure):
         'frame_query_error', 'interrupted_streams', 'raw_available', 'raw_frames', 'raw_gestures',
         'pan_updates', 'orbit_updates', 'zoom_updates', 'shift_frames', 'camera_queue_peak_microseconds',
         'camera_total_microseconds', 'stale_input_frames', 'stale_camera_batches',
-        'camera_updates_over_17ms', 'camera_updates_over_33ms', 'raw_decode_peak_microseconds')]
+        'camera_updates_over_17ms', 'camera_updates_over_33ms', 'raw_decode_peak_microseconds',
+        'command_boundaries', 'owned_foreground_updates')]
 
 
 class Profile(ctypes.Structure):
@@ -373,6 +374,12 @@ class WorkspaceActivated(adsk.core.WorkspaceEventHandler):
         request_resume()
 
 
+class CommandBoundary(adsk.core.ApplicationCommandEventHandler):
+    def notify(self, args):
+        if _native is not None:
+            _native.cad_command_boundary()
+
+
 class ResumeNavigation(adsk.core.CustomEventHandler):
     def notify(self, args):
         global _resume_requested
@@ -405,13 +412,15 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-timing.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-features.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []
         _native.cad_detach.restype = None
         _native.cad_active.argtypes = []
         _native.cad_active.restype = wintypes.BOOL
+        _native.cad_command_boundary.argtypes = []
+        _native.cad_command_boundary.restype = None
         _native.cad_counters.argtypes = [ctypes.POINTER(Counters)]
         _native.cad_counters.restype = None
         workspace = ui.workspaces.itemById(DESIGN_WORKSPACE_ID)
@@ -431,6 +440,8 @@ def run(context):
         bind(app.documentDeactivating, DocumentDeactivating())
         bind(app.documentActivated, DocumentActivated())
         bind(ui.workspaceActivated, WorkspaceActivated())
+        bind(ui.commandStarting, CommandBoundary())
+        bind(ui.commandTerminated, CommandBoundary())
     except Exception:
         stop(context)
         ui.messageBox(traceback.format_exc(), 'Trackpad CAD')

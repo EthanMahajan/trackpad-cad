@@ -30,7 +30,7 @@ if(WIN32)
     endif()
 
     add_library(fusion-navigation SHARED integrations/fusion/fusion_navigation.cpp src/raw_touchpad.cpp)
-    set_property(TARGET fusion-navigation PROPERTY OUTPUT_NAME fusion-navigation-timing)
+    set_property(TARGET fusion-navigation PROPERTY OUTPUT_NAME fusion-navigation-features)
     target_compile_definitions(fusion-navigation PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(fusion-navigation PRIVATE cad_gestures user32 comctl32 hid)
     if(MSVC)
