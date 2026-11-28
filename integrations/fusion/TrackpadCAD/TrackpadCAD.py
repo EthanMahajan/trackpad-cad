@@ -36,6 +36,7 @@ _model_up = Z_UP
 _diagnostics = False
 _resume_requested = False
 _resume_event_registered = False
+_attach_us = 0
 _readback_changes = 0
 _viewport_refreshes = 0
 _scene_update_peak_us = 0
@@ -58,7 +59,8 @@ class Counters(ctypes.Structure):
         'pan_updates', 'orbit_updates', 'zoom_updates', 'shift_frames', 'camera_queue_peak_microseconds',
         'camera_total_microseconds', 'stale_input_frames', 'stale_camera_batches',
         'camera_updates_over_17ms', 'camera_updates_over_33ms', 'raw_decode_peak_microseconds',
-        'command_boundaries', 'owned_foreground_updates')]
+        'command_boundaries', 'owned_foreground_updates', 'first_camera_microseconds',
+        'first_camera_after_command_peak_microseconds')]
 
 
 class Profile(ctypes.Structure):
@@ -125,6 +127,7 @@ def report_diagnostics():
     _native.cad_counters(ctypes.byref(counts))
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
     values['active'] = bool(_native.cad_active())
+    values['attach_microseconds'] = _attach_us
     values['camera_readback_changes'] = _readback_changes
     values['viewport_refreshes'] = _viewport_refreshes
     values['scene_update_peak_microseconds'] = _scene_update_peak_us
@@ -251,9 +254,10 @@ def bind(event, handler):
 
 
 def attach_view(app):
-    global _camera_options, _diagnostics, _model_up
+    global _camera_options, _diagnostics, _model_up, _attach_us
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
     global _scene_update_peak_us
+    started = perf_counter_ns()
     workspace = app.userInterface.activeWorkspace
     viewport = app.activeViewport
     if (not workspace or workspace.id != DESIGN_WORKSPACE_ID or not viewport or
@@ -269,8 +273,9 @@ def attach_view(app):
     result = _native.cad_attach(ctypes.byref(profile), update)
     if result:
         raise RuntimeError(f'Could not attach to the Fusion viewport. Windows error {result}.')
-    report_diagnostics()
     app.log(f'Trackpad CAD enabled ({backend}) in the central Fusion viewport. Ctrl+Alt+F12 disables it.')
+    _attach_us = (perf_counter_ns() - started) // 1000
+    report_diagnostics()
 
 
 def toggle():
@@ -412,7 +417,7 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-features.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-recovery.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []

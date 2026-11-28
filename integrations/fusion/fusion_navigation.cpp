@@ -101,6 +101,8 @@ struct Counters {
     std::uint64_t raw_decode_peak_microseconds{};
     std::uint64_t command_boundaries{};
     std::uint64_t owned_foreground_updates{};
+    std::uint64_t first_camera_microseconds{};
+    std::uint64_t first_camera_after_command_peak_microseconds{};
 };
 
 // Deliver Fusion's native mouse conventions to the same in-process window. The
@@ -323,7 +325,9 @@ public:
         // reacquire even if Fusion discarded the old sequence's UP messages.
         restart_pointer_on_down_ = true;
         pointer_drives_motion_ = false;
+        camera_cost_ = cad::initial_camera_cost;
         next_delivery_ = 0;
+        awaiting_command_camera_ = true;
     }
 
     Counters counters() const {
@@ -773,13 +777,21 @@ private:
         const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, canvas_, anchor_.x, anchor_.y);
         const auto finished = now();
         const auto elapsed = finished - start;
+        if (counters_.camera_updates == 0 && counters_.camera_failures == 0) {
+            counters_.first_camera_microseconds = elapsed;
+        }
         counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, elapsed);
         counters_.camera_total_microseconds += elapsed;
         counters_.camera_updates_over_17ms += elapsed >= 16'667;
         counters_.camera_updates_over_33ms += elapsed >= 33'333;
         if (applied) {
             if (command_boundary == counters_.command_boundaries) {
-                camera_cost_ = camera_cost_ == 0 ? elapsed : (3 * camera_cost_ + elapsed) / 4;
+                if (awaiting_command_camera_) {
+                    auto& peak = counters_.first_camera_after_command_peak_microseconds;
+                    peak = std::max(peak, elapsed);
+                    awaiting_command_camera_ = false;
+                }
+                camera_cost_ = cad::update_camera_cost(camera_cost_, elapsed);
                 next_delivery_ = cad::camera_deadline(finished, elapsed, camera_cost_);
             }
             ++counters_.camera_updates;
@@ -1027,7 +1039,8 @@ private:
     UINT motion_message_{};
     std::uint64_t posted_at_{};
     std::uint64_t next_delivery_{};
-    std::uint64_t camera_cost_{};
+    std::uint64_t camera_cost_{cad::initial_camera_cost};
+    bool awaiting_command_camera_{};
     bool post_pending_{};
     bool delivery_timer_{};
     bool delivery_active_{};

@@ -114,6 +114,17 @@ int main() {
           cad::camera_deadline(112'000, 12'000, 12'000) == 124'000 &&
           cad::camera_deadline(155'000, 55'000, 15'000) == 159'000,
           "Fast frames keep their cadence and a render stall cannot trigger an immediate second refresh");
+    auto redraw_cost = cad::update_camera_cost(cad::initial_camera_cost, 120'000);
+    check(cad::camera_interval(redraw_cost) <= 23'000,
+          "A slow first refresh cannot push subsequent redraws to the slowest cadence");
+    redraw_cost = cad::update_camera_cost(cad::update_camera_cost(redraw_cost, 4'000), 4'000);
+    check(cad::camera_interval(redraw_cost) == 16'668,
+          "The normal cadence returns after two warm redraws");
+    for (int n = 0; n < 12; ++n) {
+        redraw_cost = cad::update_camera_cost(redraw_cost, 26'000);
+    }
+    check(cad::camera_interval(redraw_cost) >= 39'000,
+          "Sustained heavy redraws still get time to process input");
 
     auto filtered = settings();
     filtered.reject_pan_spikes = true;

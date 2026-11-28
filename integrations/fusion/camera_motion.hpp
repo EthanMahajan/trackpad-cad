@@ -7,9 +7,18 @@
 
 namespace cad {
 
+constexpr std::uint64_t initial_camera_cost = 8'334;
+constexpr std::uint64_t maximum_camera_cost = 20'000;
+
+constexpr std::uint64_t update_camera_cost(std::uint64_t estimate, std::uint64_t elapsed) {
+    // A cold redraw or model rebuild can make one callback much slower than
+    // the following frames. Bound its influence while adapting to sustained load.
+    return (3 * estimate + std::min(elapsed, maximum_camera_cost)) / 4;
+}
+
 // Leave Fusion time to process new input between full viewport redraws.
 constexpr std::uint64_t camera_interval(std::uint64_t refresh_cost) {
-    return std::clamp(refresh_cost, std::uint64_t{8'334}, std::uint64_t{20'000}) * 2;
+    return std::clamp(refresh_cost, initial_camera_cost, maximum_camera_cost) * 2;
 }
 
 constexpr std::uint64_t camera_deadline(std::uint64_t finished, std::uint64_t elapsed,
