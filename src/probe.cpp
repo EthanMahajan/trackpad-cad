@@ -243,10 +243,12 @@ private:
             pointer.type = touchpad_type;
             auto& info = pointer.touchInfo.pointerInfo;
             info.pointerType = touchpad_type;
-            info.pointerId = static_cast<UINT32>(i + 1);
-            info.pointerFlags = phase_ >= steps ? POINTER_FLAG_UP :
-                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
-                (phase_ == 0 ? POINTER_FLAG_DOWN : POINTER_FLAG_UPDATE);
+            info.pointerId = static_cast<UINT32>(i);
+            info.pointerFlags = POINTER_FLAG_CONFIDENCE;
+            if (phase_ < steps) {
+                info.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            }
+            info.dwTime = static_cast<DWORD>(1 + phase_ * 12);
             info.ptHimetricLocation = {2'500 + static_cast<LONG>(i) * 2'500 + phase_ * 30,
                                        1'100 + phase_ * 95};
         }

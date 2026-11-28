@@ -1,0 +1,10 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "author": "Trackpad CAD contributors",
+  "description": { "": "Experimental two-finger navigation on Windows Precision Touchpads." },
+  "version": "0.1.0",
+  "runOnStartup": false,
+  "supportedOS": "windows",
+  "editEnabled": true
+}

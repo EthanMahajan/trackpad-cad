@@ -1,0 +1,15 @@
+{
+  "backend": "camera",
+  "pan_pixels": 1100,
+  "orbit_pixels": 1000,
+  "wheel_detents": 12,
+  "smoothing_hz": 14,
+  "arbitration": "adaptive",
+  "pan_inertia": false,
+  "orbit_inertia": false,
+  "zoom_inertia": false,
+  "camera_pan_gain": 1.45,
+  "camera_orbit_radians": 5.2,
+  "camera_zoom_gain": 1.15,
+  "diagnostics": false
+}

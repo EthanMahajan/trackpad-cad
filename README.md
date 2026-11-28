@@ -1,0 +1,66 @@
+# Trackpad CAD
+
+Trackpad CAD is a Windows 11 Precision Touchpad diagnostic and experimental Autodesk Fusion navigation add-in. The diagnostic, gesture engine, and Windows integration are written in C++20. Fusion loads its optional integration through a small Python add-in.
+
+## Build and test
+
+On Windows x64 with CMake 3.24 or newer and a Visual Studio C++ toolchain with the Windows SDK:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+A single-configuration Ninja build puts binaries directly in `build`. A Visual Studio build puts them in `build\Release`. The initial Windows build used CMake 3.31, Ninja 1.13, and Zig 0.15.2's C++ compiler. See the [development log](docs/development-log.md) for versions, feasibility results, and architecture decisions.
+
+## Input diagnostic
+
+Run `trackpad-probe.exe` and keep the pointer inside its test area.
+
+| Key | Action |
+| --- | --- |
+| F1 | Use normal Windows gesture delivery and count resulting wheel messages. |
+| F2 | Register the probe window for touchpad pointer messages and forward those messages to Windows. |
+| F3 | Register the probe window and consume its touchpad pointer messages. |
+| F4 | Test whether the low-level mouse hook sees and can block physical wheel messages addressed to the active probe window. |
+| F5 | Send a synthetic swipe into the active probe window. The pointer must be over that window. |
+| R | Save a snapshot if a summary file was specified, then reset counts. |
+| Esc | Close the probe. |
+
+`--inventory --summary PATH` writes the available device and API information and exits. `--summary PATH` writes counts and timing to a local file. R appends phase results to `PATH.history.txt`. For a full physical pass, compare F1 and F3 with a two-finger diagonal swipe and pinch in both directions. Then return to F1, enable F4, and repeat. Finally, scroll a separate application and check the background frame count.
+
+Contact recording is off by default. `--record PATH` explicitly enables local CSV recording with contact IDs, positions, down/confidence flags, scan and arrival times, and whether Shift is held on a contact frame. The recording can include frames captured while other apps are foreground. Close the probe to flush the recording. The diagnostic does not record ordinary keystrokes or transmit data.
+
+```powershell
+.\build\gesture-replay.exe .\captures\motions.csv --unfiltered --simultaneous --commands
+.\build\gesture-replay.exe --synthetic --accelerated --simultaneous --inertia
+```
+
+Replay reports accumulated pan, orbit, and zoom travel and CPU time per frame. `--commands` writes semantic commands as CSV. Omit `--unfiltered` to compare adaptive smoothing on the same capture. `--linear`, `--accelerated`, and `--power` select the response curve.
+
+## Fusion experiment
+
+1. Assemble a local package with `cmake --install build --config Release --prefix build/package`. Copy its `TrackpadCAD` folder into `%APPDATA%\Autodesk\Autodesk Fusion 360\API\AddIns`.
+2. In an open Design document, press **Shift+S**, find **TrackpadCAD**, and switch **Run** on. Leave **Run on Startup** unchecked while evaluating the prototype.
+3. Close the manager and select **Utilities → Add-Ins → Toggle Trackpad CAD**. Put the pointer in the center of the design canvas. Try a diagonal two-finger swipe, hold Shift mid-swipe for orbit, and pinch to zoom. Use the **Fusion** mouse setup in Fusion preferences.
+4. **Ctrl+Alt+F12** disables the bridge. The toolbar command also toggles it. Re-enable after changing documents or resizing the canvas window. To uninstall, stop the add-in and remove its folder after closing Fusion.
+
+Edit the installed `profile.json` while the bridge is disabled. Turning it back on reloads the file. The default `camera` backend applies smooth, proportional zoom around the cursor's projection onto the camera-target plane. Orbit rotates freely around the camera target. The `native` backend uses Fusion mouse controls and Fusion's pivot preferences. In that backend, pan/orbit gains are pixels per approximately 100 mm of touchpad travel and the zoom gain is detents per unit change in log finger separation. Set `smoothing_hz` to zero to disable filtering. Inertia is independently switchable and defaults off.
+
+Set `diagnostics` to true to write aggregate pointer and camera counters to `navigation-diagnostics.json` inside the installed add-in folder. The add-in records no contact positions in this file. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe. Disable the bridge through its toolbar toggle or stop the add-in to capture final counts.
+
+| Target | State |
+| --- | --- |
+| Precision Touchpad on the Framework Laptop 13 Pro | Hardware-verified contact capture, background delivery, diagonal reconstruction and owned-window pointer consumption. |
+| Autodesk Fusion, Windows 11 | Experimental Design canvas add-in. See the [development log](docs/development-log.md) for validation status and known limits. |
+| SolidWorks, Onshape | Input conventions investigated. No backend enabled. |
+| FreeCAD, SolidCraft | Future integrations. |
+
+The bridge targets the center of the Design canvas. Native mouse messages stay inside Fusion. The native backend interleaves drag and wheel output and accumulates fractions between whole wheel detents. Geometry-based and last-selection pivots are unavailable. The application has no driver, system-wide input filter, or startup registration.
+
+## Backend development
+
+An input adapter emits `cad::Frame` with stable IDs, a monotonic timestamp, contact confidence and Shift state. Use a common physical scale for both axes. Rebase on device changes and call `GestureEngine::cancel` when leaving a viewport, opening a modal, losing input, or stopping an integration. Call `advance` only while eligible for inertia. Keep latest motion bounded and avoid applying stale deltas after a focus change.
+
+A backend implements `NavigationBackend`, reports native, emulated or unavailable capabilities, then maps semantic translation and log zoom into the app's camera controls. Pair interception with application-owned input handling and separately verify that native gesture delivery is suppressed. Test ordinary clicks, scroll, focus transitions and release cleanup against the target application before enabling it by default.

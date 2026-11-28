@@ -1,0 +1,138 @@
+#include "gesture_engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+void check(bool value, const char* reason) {
+    if (!value) {
+        std::cerr << reason << '\n';
+        std::exit(1);
+    }
+}
+
+bool near(double a, double b) { return std::abs(a - b) < 1e-10; }
+
+cad::Frame frame(std::uint64_t time, double x, double y, double span = .2, bool shift = false) {
+    cad::Frame f;
+    f.contacts[0] = {3, x - span / 2, y, true, true};
+    f.contacts[1] = {8, x + span / 2, y, true, true};
+    f.count = 2;
+    f.shift = shift;
+    f.microseconds = time;
+    return f;
+}
+
+bool quiet(cad::Navigation output) {
+    return near(output.translation.x, 0) && near(output.translation.y, 0) && near(output.log_zoom, 0);
+}
+
+cad::GestureSettings settings() {
+    cad::GestureSettings options;
+    options.smoothing_hz = 0;
+    options.pan_threshold = 0;
+    return options;
+}
+}  // namespace
+
+int main() {
+    cad::GestureEngine engine(settings());
+    check(quiet(engine.update(frame(0, .4, .3))), "Baseline");
+    auto out = engine.update(frame(8'000, .42, .3));
+    check(out.drag == cad::Drag::pan && near(out.translation.x, .02) && near(out.translation.y, 0), "Horizontal");
+    out = engine.update(frame(16'000, .42, .33));
+    check(near(out.translation.x, 0) && near(out.translation.y, .03), "Vertical");
+    out = engine.update(frame(24'000, .445, .36));
+    check(near(out.translation.x, .025) && near(out.translation.y, .03), "Diagonal");
+    auto reordered = frame(32'000, .465, .34);
+    std::swap(reordered.contacts[0], reordered.contacts[1]);
+    out = engine.update(reordered);
+    check(near(out.translation.x, .02) && near(out.translation.y, -.02), "Stable identifiers despite order");
+    check(quiet(engine.update(frame(40'000, .48, .33, .2, true))), "Shift rebases");
+    out = engine.update(frame(48'000, .49, .35, .2, true));
+    check(out.drag == cad::Drag::orbit && near(out.translation.x, .01) && near(out.translation.y, .02), "Orbit");
+    check(quiet(engine.update(frame(56'000, .5, .36))), "Shift release rebases");
+    auto replacement = frame(64'000, .7, .6);
+    replacement.contacts[1].id = 9;
+    check(quiet(engine.update(replacement)), "Finger replacement");
+    replacement.contacts[2] = {10, .3, .4, true, true};
+    replacement.count = 3;
+    check(quiet(engine.update(replacement)), "Third finger");
+    check(quiet(engine.update(frame(90'000, .4, .3))), "Rebase after third finger");
+    check(quiet(engine.update(frame(200'000, .3, .2))), "Rebase after report gap");
+    engine.cancel();
+    check(quiet(engine.update(frame(208'000, .6, .5))), "External cancellation guards focus and device changes");
+
+    auto simultaneous = settings();
+    simultaneous.arbitration = cad::Arbitration::simultaneous;
+    cad::GestureEngine pinch(simultaneous);
+    pinch.update(frame(0, .5, .3));
+    out = pinch.update(frame(8'000, .505, .315, .202));
+    check(near(out.log_zoom, 0), "Suppress slight separation change");
+    out = pinch.update(frame(16'000, .51, .33, .24));
+    check(near(out.translation.x, .005) && near(out.log_zoom, std::log(.24 / .202)), "Parallel pan and pinch");
+    out = pinch.update(frame(24'000, .51, .33, .22));
+    check(near(out.log_zoom, std::log(.22 / .24)), "Pinch contraction");
+
+    auto dominant = settings();
+    dominant.arbitration = cad::Arbitration::dominant;
+    cad::GestureEngine locked(dominant);
+    locked.update(frame(0, .4, .3));
+    locked.update(frame(8'000, .44, .3));
+    check(quiet(locked.update(frame(16'000, .44, .3, .25))), "Dominant mode retains original intent");
+    cad::GestureEngine adaptive(settings());
+    adaptive.update(frame(0, .4, .3));
+    adaptive.update(frame(8'000, .44, .3));
+    check(quiet(adaptive.update(frame(16'000, .44, .3, .25))), "Adaptive transition rebases");
+    check(adaptive.update(frame(24'000, .44, .3, .28)).log_zoom > 0, "Adaptive pinch takes over");
+    check(quiet(adaptive.update(frame(32'000, .47, .33, .28))), "Adaptive pan transition rebases");
+    check(adaptive.update(frame(40'000, .5, .36, .28)).translation.x > 0, "Adaptive pan resumes");
+
+    auto accelerated = settings();
+    accelerated.pan.curve = cad::Curve::accelerated;
+    cad::GestureEngine motion(accelerated);
+    motion.update(frame(0, .4, .3));
+    const auto slow = motion.update(frame(8'000, .4003, .3));
+    const auto fast = motion.update(frame(16'000, .43, .3));
+    check(fast.translation.x / .0297 > slow.translation.x / .0003, "Velocity gain increases at speed");
+    cad::GestureEngine circle(settings());
+    circle.update(frame(0, .6, .3));
+    double x{}, y{};
+    for (int i = 1; i <= 60; ++i) {
+        const double angle = i * 6.283185307179586 / 60;
+        out = circle.update(frame(i * 8'000, .5 + .1 * std::cos(angle), .3 + .1 * std::sin(angle)));
+        x += out.translation.x;
+        y += out.translation.y;
+    }
+    check(near(x, 0) && near(y, 0), "Curved motion closes without directional bias");
+
+    auto inertial = settings();
+    inertial.pan.inertia.enabled = true;
+    const auto run = [&](cad::GestureEngine& test) {
+        for (int i = 0; i < 10; ++i) {
+            test.update(frame(i * 10'000, .4 + i * .01, .3 + i * .01));
+        }
+        cad::Frame release;
+        release.microseconds = 100'000;
+        test.update(release);
+    };
+    cad::GestureEngine coast(inertial), spaced(inertial), disabled(settings());
+    run(coast);
+    run(spaced);
+    run(disabled);
+    check(quiet(disabled.advance(110'000)), "Pan inertia can be independently disabled");
+    const auto first = coast.advance(110'000);
+    const auto second = coast.advance(120'000);
+    const auto whole = spaced.advance(120'000);
+    check(first.inertial && first.translation.x > second.translation.x && second.translation.x > 0,
+          "Release velocity and exponential decay");
+    check(near(whole.translation.x, first.translation.x + second.translation.x), "Frame-rate independent inertia");
+    auto touch = frame(123'000, .4, .3);
+    touch.count = 1;
+    coast.update(touch);
+    check(quiet(coast.advance(130'000)), "Any new contact immediately stops inertia");
+    spaced.cancel();
+    check(quiet(spaced.advance(130'000)), "External lifecycle cancellation stops inertia");
+}
