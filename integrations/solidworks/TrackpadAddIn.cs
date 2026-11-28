@@ -243,7 +243,7 @@ namespace TrackpadCAD
         {
             // Semantic distances are normalized to approximately 100 mm of finger travel.
             if (drag == 2 && (x != 0 || y != 0))
-                view.RotateAboutCenter(Limit(y * -3.0, 0.35), Limit(x * -3.0, 0.35));
+                view.RotateAboutCenter(Limit(y * 3.0, 0.35), Limit(x * 3.0, 0.35));
             if (drag == 1 && (x != 0 || y != 0))
                 view.TranslateBy(Limit(x * 1.5, 0.25), Limit(y * -1.5, 0.25));
             if (logZoom != 0)
