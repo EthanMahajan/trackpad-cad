@@ -15,14 +15,13 @@ Vector operator*(Vector a, double s) { return {a.x * s, a.y * s}; }
 double length(Vector a) { return std::hypot(a.x, a.y); }
 
 double gain(const Response& response, double speed) {
-    speed = std::clamp(speed, 0.025, 8.0);
     double scale = response.sensitivity * (response.reversed ? -1.0 : 1.0);
     if (response.curve == Curve::accelerated) {
-        scale *= 1.0 + response.acceleration * speed;
+        scale *= 1.0 + response.acceleration * std::clamp(speed, 0.025, 8.0);
     } else if (response.curve == Curve::power) {
-        scale *= std::pow(speed, response.exponent - 1.0);
+        scale *= std::pow(std::clamp(speed, 0.025, 8.0), response.exponent - 1.0);
     }
-    return scale;
+    return scale * speed_multiplier(response.speed_curve, speed);
 }
 
 double retained(double speed, const Inertia& settings) {
@@ -46,7 +45,39 @@ double travel(double dt, double& speed, const Inertia& settings) {
 }
 }  // namespace
 
+double speed_multiplier(const SpeedCurve& curve, double speed) {
+    if (curve.style == Curve::linear || curve.limit <= 1.0) {
+        return 1.0;
+    }
+    const double minimum = 1.0 / curve.limit;
+    if (speed <= 0) {
+        return minimum;
+    }
+    const double ratio = speed / curve.midpoint;
+    if (curve.style == Curve::capped_power) {
+        return std::clamp(std::pow(ratio, curve.growth), minimum, curve.limit);
+    }
+    if (curve.style == Curve::natural) {
+        const double ramp = -std::expm1(-std::log1p(minimum) * std::pow(ratio, curve.growth));
+        return minimum + (curve.limit - minimum) * ramp;
+    }
+    const double log_limit = std::log(curve.limit);
+    const double normalized = curve.growth * std::log(ratio) / log_limit;
+    if (curve.style == Curve::smoothstep) {
+        const double t = std::clamp(0.5 + normalized / 3.0, 0.0, 1.0);
+        return std::exp(log_limit * (2.0 * t * t * (3.0 - 2.0 * t) - 1.0));
+    }
+    // Logarithmically symmetric sensitivity with Raw Accel's default tanh smoothing.
+    return std::exp(log_limit * std::tanh(normalized));
+}
+
 GestureEngine::GestureEngine(GestureSettings settings) : settings_(settings) {}
+
+void GestureEngine::set_speed_curves(SpeedCurve pan, SpeedCurve zoom) {
+    settings_.pan.speed_curve = pan;
+    settings_.zoom.speed_curve = zoom;
+    cancel();
+}
 
 const Response& GestureEngine::response(Drag drag) const {
     return drag == Drag::orbit ? settings_.orbit : settings_.pan;

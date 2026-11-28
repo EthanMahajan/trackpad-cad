@@ -39,6 +39,35 @@ cad::GestureSettings settings() {
 }  // namespace
 
 int main() {
+    for (const auto style : {cad::Curve::natural, cad::Curve::capped_power, cad::Curve::smoothstep, cad::Curve::motivity}) {
+        const cad::SpeedCurve curve{style, 0.75, 1.1, 2.0};
+        check(near(cad::speed_multiplier(curve, 0), 0.5), "Nonlinear slow-speed limit");
+        check(near(cad::speed_multiplier(curve, 0.75), 1), "Nonlinear neutral midpoint");
+        check(cad::speed_multiplier(curve, 0.25) < 1 && cad::speed_multiplier(curve, 2.25) > 1,
+              "Slow gestures gain precision and fast gestures gain speed");
+        check(near(cad::speed_multiplier(curve, 1e20), 2), "Nonlinear fast-speed limit");
+    }
+    const cad::SpeedCurve motivity{cad::Curve::motivity, 0.75, 1.1, 2.0};
+    check(near(cad::speed_multiplier(motivity, 0.25) * cad::speed_multiplier(motivity, 2.25), 1),
+          "Motivity is logarithmically symmetric around the midpoint");
+    check(near(cad::speed_multiplier({}, 5), 1), "Linear response leaves speed unchanged");
+    const auto motion_for_interval = [&](std::uint64_t interval) {
+        auto options = settings();
+        options.arbitration = cad::Arbitration::simultaneous;
+        cad::GestureEngine accelerated(options);
+        accelerated.set_speed_curves(motivity, motivity);
+        accelerated.update(frame(0, .4, .3));
+        return accelerated.update(frame(interval, .424, .318, .21));
+    };
+    const auto slow_response = motion_for_interval(75'000);
+    const auto fast_response = motion_for_interval(12'000);
+    check(slow_response.translation.x < .024 && fast_response.translation.x > .024 &&
+          near(slow_response.translation.x / slow_response.translation.y,
+               fast_response.translation.x / fast_response.translation.y),
+          "Motivity scales diagonal pan without changing direction");
+    const auto linear_zoom = std::log(.21 / .20);
+    check(slow_response.log_zoom < linear_zoom && fast_response.log_zoom > linear_zoom,
+          "Motivity scales incremental pinch by speed");
     cad::GestureEngine engine(settings());
     check(quiet(engine.update(frame(0, .4, .3))), "Baseline");
     auto out = engine.update(frame(8'000, .42, .3));

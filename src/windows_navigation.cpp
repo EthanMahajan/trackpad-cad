@@ -341,6 +341,11 @@ public:
 
     std::uint64_t gesture_id() const { return counters_.claimed_gestures; }
 
+    void set_speed_curves(cad::SpeedCurve pan, cad::SpeedCurve zoom) {
+        command_boundary();
+        engine_.set_speed_curves(pan, zoom);
+    }
+
 private:
     static constexpr auto raw_class = L"TrackpadCADFusionRawInput";
 
@@ -1179,6 +1184,22 @@ extern "C" __declspec(dllexport) BOOL cad_active() noexcept {
 
 extern "C" __declspec(dllexport) std::uint64_t cad_viewport_gesture_id() noexcept {
     return receiver ? (*receiver)->gesture_id() : 0;
+}
+
+extern "C" __declspec(dllexport) BOOL cad_set_viewport_curves(const cad::SpeedCurve* pan,
+                                                             const cad::SpeedCurve* zoom) noexcept {
+    const auto valid = [](const cad::SpeedCurve* curve) {
+        return curve && (curve->style == cad::Curve::linear ||
+            (curve->style >= cad::Curve::natural && curve->style <= cad::Curve::motivity)) &&
+            curve->midpoint >= 0.05 && curve->midpoint <= 30 &&
+            curve->growth >= 0.1 && curve->growth <= 5 && curve->limit >= 1 && curve->limit <= 5;
+    };
+    if (!receiver || !valid(pan) || !valid(zoom)) {
+        return FALSE;
+    }
+    const auto active = *receiver;
+    active->set_speed_curves(*pan, *zoom);
+    return TRUE;
 }
 
 extern "C" __declspec(dllexport) void cad_command_boundary() noexcept {

@@ -11,7 +11,16 @@ struct Vector {
 
 enum class Drag { none, pan, orbit };
 enum class Arbitration { simultaneous, dominant, adaptive };
-enum class Curve { linear, accelerated, power };
+enum class Curve { linear, accelerated, power, natural, capped_power, smoothstep, motivity };
+
+struct SpeedCurve {
+    Curve style{Curve::linear};
+    double midpoint{1.0};
+    double growth{1.0};
+    double limit{1.5};
+};
+
+double speed_multiplier(const SpeedCurve& curve, double speed);
 
 struct Inertia {
     bool enabled{};
@@ -28,6 +37,7 @@ struct Response {
     double exponent{1.2};
     bool reversed{};
     Inertia inertia{};
+    SpeedCurve speed_curve{};
 };
 
 struct GestureSettings {
@@ -58,6 +68,7 @@ public:
     Navigation update(const Frame& frame);
     Navigation advance(std::uint64_t microseconds);
     void cancel();
+    void set_speed_curves(SpeedCurve pan, SpeedCurve zoom);
 
 private:
     enum class Intent { undecided, translate, pinch };

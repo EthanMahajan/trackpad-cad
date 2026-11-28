@@ -7,7 +7,7 @@ using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swpublished;
 
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.2.0")]
+[assembly: AssemblyFileVersion("0.1.3.0")]
 
 namespace TrackpadCAD
 {
@@ -182,6 +182,7 @@ namespace TrackpadCAD
                     updated.Save();
                     settings = updated;
                     orbit.Reset();
+                    ConfigureSpeedCurves();
                 }))
                 {
                     dialog.ShowDialog(owner);
@@ -257,6 +258,7 @@ namespace TrackpadCAD
                 lastReportedUpdates = 0;
                 peakRedrawTicks = 0;
                 Report("viewport attached");
+                ConfigureSpeedCurves();
             }
             else if (result == 1223) // ERROR_CANCELLED from the emergency shortcut
             {
@@ -280,6 +282,16 @@ namespace TrackpadCAD
             orbitGesture = 0;
         }
 
+        private void ConfigureSpeedCurves()
+        {
+            if (viewport == IntPtr.Zero || Native.cad_active() == 0)
+                return;
+            var pan = settings.PanCurve;
+            var zoom = settings.ZoomCurve;
+            if (Native.cad_set_viewport_curves(ref pan, ref zoom) == 0)
+                Report("speed curve configuration rejected");
+        }
+
         private int ApplyCamera(int drag, double x, double y, double logZoom, IntPtr canvas, int anchorX, int anchorY)
         {
             if (app == null || view == null || canvas != viewport || applying || settingsOpen)
@@ -300,11 +312,11 @@ namespace TrackpadCAD
                     if (orbitGesture != gesture)
                         orbit.Reset();
                     orbitGesture = gesture;
-                    double gain = 3.0 * settings.OrbitPercent / 100 * (settings.ReverseOrbit ? -1 : 1);
-                    orbit.Apply(document, active, math, settings, SolidWorksCamera.Limit(x * gain, 0.35),
-                        SolidWorksCamera.Limit(y * gain, 0.35));
+                    double gain = 3.0 * settings.OrbitPercent / 100;
+                    orbit.Apply(document, active, math, settings, SolidWorksCamera.Limit(x * gain * settings.Sign(Direction.OrbitX), 0.35),
+                        SolidWorksCamera.Limit(y * gain * settings.Sign(Direction.OrbitY), 0.35));
                 }
-                SolidWorksCamera.ApplyPanAndZoom(active, drag, x, y, logZoom, settings);
+                SolidWorksCamera.ApplyPanAndZoom(active, drag, x, y, logZoom, settings, canvas, anchorX, anchorY);
                 long redrawStarted = diagnostics ? Stopwatch.GetTimestamp() : 0;
                 active.GraphicsRedraw(null);
                 if (diagnostics)
@@ -356,16 +368,41 @@ namespace TrackpadCAD
     internal static class SolidWorksCamera
     {
         internal static void ApplyPanAndZoom(IModelView view, int drag, double x, double y, double logZoom,
-                                   NavigationSettings settings)
+                                             NavigationSettings settings, IntPtr canvas, int anchorX, int anchorY)
         {
             // Semantic distances are normalized to approximately 100 mm of finger travel.
             if (drag == 1 && (x != 0 || y != 0))
             {
                 double gain = 1.5 * settings.PanPercent / 100;
-                view.TranslateBy(Limit(x * gain, 0.25), Limit(-y * gain, 0.25));
+                view.TranslateBy(Limit(x * gain * settings.Sign(Direction.PanX), 0.25),
+                    Limit(-y * gain * settings.Sign(Direction.PanY), 0.25));
             }
             if (logZoom != 0)
-                view.ZoomByFactor(Math.Exp(Limit(logZoom * settings.ZoomPercent / 100, 0.35)));
+            {
+                double factor = Math.Exp(Limit(logZoom * settings.ZoomPercent / 100 * settings.Sign(Direction.Zoom), 0.35));
+                var cursor = new Native.ClientPoint { X = anchorX, Y = anchorY };
+                if (settings.ZoomAt == ZoomTarget.Cursor && !view.HasPerspective() &&
+                    Native.ScreenToClient(canvas, ref cursor))
+                    ZoomAboutCursor(view, factor, cursor.X, cursor.Y);
+                else
+                    view.ZoomByFactor(factor);
+            }
+        }
+
+        internal static void ZoomAboutCursor(IModelView view, double factor, double clientX, double clientY)
+        {
+            var before = (double[])view.Transform.ArrayData;
+            view.ZoomByFactor(factor);
+            var after = (double[])view.Transform.ArrayData;
+            if (!(before[12] > 0) || !(after[12] > 0))
+                return;
+
+            // Scale the original cursor anchor about the model origin, then remove its pixel drift.
+            double ratio = after[12] / before[12];
+            double viewUnitsPerPixel = view.Scale2 / after[12];
+            double dx = clientX - (after[9] + (clientX - before[9]) * ratio);
+            double dy = clientY - (after[10] + (clientY - before[10]) * ratio);
+            view.TranslateBy(dx * viewUnitsPerPixel, -dy * viewUnitsPerPixel);
         }
 
         internal static double Limit(double value, double magnitude)
@@ -377,6 +414,13 @@ namespace TrackpadCAD
     internal static class Native
     {
         internal const string Library = "trackpad-navigation.dll";
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct ClientPoint { internal int X, Y; }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool ScreenToClient(IntPtr hwnd, ref ClientPoint point);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int CameraUpdate(int drag, double x, double y, double logZoom,
@@ -407,6 +451,9 @@ namespace TrackpadCAD
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern ulong cad_viewport_gesture_id();
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int cad_set_viewport_curves(ref SpeedCurve pan, ref SpeedCurve zoom);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void cad_navigation_stats(out NavigationStats stats);
