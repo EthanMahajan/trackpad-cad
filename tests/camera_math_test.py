@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations/fusion/TrackpadCAD'))
-from camera_math import Vec, Y_UP, Z_UP, transform
+from camera_math import Vec, Y_UP, Z_UP, transform, zoom_anchor_on_target_plane
 
 
 class CameraMathTest(unittest.TestCase):
@@ -109,6 +109,23 @@ class CameraMathTest(unittest.TestCase):
                 self.assertAlmostEqual(eye.z, 10 if orthographic else 10 * exp(-.21))
                 self.assertAlmostEqual(width, 10 * exp(-.21))
                 self.assertAlmostEqual(height, 5 * exp(-.21))
+
+    def test_cursor_zoom_uses_the_projected_ray_at_arbitrary_depth(self):
+        offset = Vec(2, -1.5, 0)
+        for orthographic in (False, True):
+            for depth in (.35, 1.4):
+                with self.subTest(orthographic=orthographic, depth=depth):
+                    point = (offset + self.eye * (1 - depth) if orthographic
+                             else self.eye + (offset - self.eye) * depth)
+                    measured = zoom_anchor_on_target_plane(point, self.eye, self.target, orthographic)
+                    self.check_vector(measured, offset)
+                    eye, target, _, width, height = transform(
+                        self.eye, self.target, self.up, 10, 5, (0, 0), (0, 0), (0, 0), .21,
+                        orthographic, cursor_offset=measured)
+                    if orthographic:
+                        self.check_vector(target + Vec(.2 * width, -.3 * height, 0), offset)
+                    else:
+                        self.assertLess(hypot(*(offset - self.eye).cross(offset - eye)), 1e-9)
 
 
 if __name__ == '__main__':

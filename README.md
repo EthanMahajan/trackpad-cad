@@ -50,7 +50,7 @@ Open **Utilities → Add-Ins → Trackpad CAD Settings** to choose **Constrained
 
 For advanced settings, edit the installed `profile.json` while the bridge is disabled. Turning it back on reloads the file. Set any of `invert_pan_x`, `invert_pan_y`, `invert_orbit_x` or `invert_orbit_y` to `true` to reverse just that axis. The `native` backend uses Fusion mouse controls and Fusion's orbit and pivot preferences. Its pan/orbit gains are pixels per approximately 100 mm of touchpad travel and the zoom gain is detents per unit change in log finger separation. Set `smoothing_hz` to zero to disable filtering. Inertia is independently switchable and defaults off.
 
-Set `diagnostics` to true to capture aggregate pointer, camera readback and viewport refresh counters. The add-in saves them to `navigation-diagnostics.json` inside the installed add-in folder when toggled or stopped. The file contains no contact positions. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe.
+Set `diagnostics` to true to capture aggregate pointer, camera timing, readback, and cursor zoom drift counters. The add-in saves them to `navigation-diagnostics.json` inside the installed add-in folder when toggled or stopped. The file contains no contact positions. With the pointer over the canvas, **Ctrl+Alt+F11** sends one synthetic diagonal swipe and **Ctrl+Alt+F10** sends one synthetic pinch.
 
 | Target | State |
 | --- | --- |

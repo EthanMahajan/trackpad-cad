@@ -9,7 +9,7 @@ from ctypes import wintypes
 
 import adsk.core
 
-from .camera_math import Vec, Y_UP, Z_UP, transform
+from .camera_math import Vec, Y_UP, Z_UP, transform, zoom_anchor_on_target_plane
 
 
 COMMAND_ID = 'TrackpadCADNavigationToggle'
@@ -32,10 +32,14 @@ _camera_options = None
 _model_up = Z_UP
 _diagnostics = False
 _readback_changes = 0
-_refresh_count = 0
+_cursor_zoom_updates = 0
+_cursor_zoom_peak_drift = 0.0
 
 CameraUpdate = ctypes.CFUNCTYPE(wintypes.BOOL, ctypes.c_int, ctypes.c_double, ctypes.c_double,
-                               ctypes.c_double, wintypes.LONG, wintypes.LONG)
+                               ctypes.c_double, wintypes.HWND, wintypes.LONG, wintypes.LONG)
+_user32 = ctypes.windll.user32
+_user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+_user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 
 
 class Counters(ctypes.Structure):
@@ -45,7 +49,7 @@ class Counters(ctypes.Structure):
         'synthetic_error', 'camera_peak_microseconds', 'queued_pointers', 'frame_query_failures',
         'frame_query_error', 'interrupted_streams', 'raw_available', 'raw_frames', 'raw_gestures',
         'pan_updates', 'orbit_updates', 'zoom_updates', 'shift_frames', 'camera_queue_peak_microseconds',
-        'camera_total_microseconds')]
+        'camera_total_microseconds', 'stale_input_frames', 'stale_camera_batches')]
 
 
 class Profile(ctypes.Structure):
@@ -113,7 +117,8 @@ def report_diagnostics():
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
     values['active'] = bool(_native.cad_active())
     values['camera_readback_changes'] = _readback_changes
-    values['viewport_refreshes'] = _refresh_count
+    values['cursor_zoom_updates'] = _cursor_zoom_updates
+    values['cursor_zoom_peak_drift_pixels'] = _cursor_zoom_peak_drift
     try:
         path = HERE / 'navigation-diagnostics.json'
         temporary = path.with_suffix('.tmp')
@@ -127,51 +132,92 @@ def xyz(point):
     return Vec(point.x, point.y, point.z)
 
 
+def cursor_in_view(viewport, target, canvas, x, y):
+    # Fusion's projection APIs can use framebuffer pixels while its viewport
+    # width and screen coordinate helpers report DPI-scaled units.
+    center = viewport.modelToViewSpace(target)
+    if center is None or center.x <= 0 or center.y <= 0:
+        return None
+    point = wintypes.POINT(x, y)
+    bounds = wintypes.RECT()
+    if (_user32.ScreenToClient(canvas, ctypes.byref(point)) and
+            _user32.GetClientRect(canvas, ctypes.byref(bounds))):
+        width, height = bounds.right, bounds.bottom
+        if (0 <= point.x < width and 0 <= point.y < height and
+                math.isclose(width * center.y, height * center.x, rel_tol=.025)):
+            return adsk.core.Point2D.create(point.x * 2 * center.x / width,
+                                          point.y * 2 * center.y / height)
+    anchor = viewport.screenToView(adsk.core.Point2D.create(x, y))
+    if anchor is not None and 0 <= anchor.x < 2 * center.x and 0 <= anchor.y < 2 * center.y:
+        return anchor
+    return None
+
+
 @CameraUpdate
-def update_camera(drag, dx, dy, log_zoom, x, y):
-    global _readback_changes, _refresh_count
+def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
+    global _readback_changes, _cursor_zoom_updates, _cursor_zoom_peak_drift
     app = adsk.core.Application.get()
     try:
         viewport = app.activeViewport
-        if not viewport or not viewport.width or not viewport.height:
+        if not viewport:
             return False
         camera = viewport.camera
-        eye, target, up = xyz(camera.eye), xyz(camera.target), xyz(camera.upVector)
+        target_point = camera.target
+        eye, target, up = xyz(camera.eye), xyz(target_point), xyz(camera.upVector)
         old_eye, old_target = eye, target
         ortho, width, height = camera.getExtents()
         if not ortho:
+            view_height = viewport.height
+            if not view_height:
+                return False
             height = 2 * math.hypot(*(eye - target)) * math.tan(camera.perspectiveAngle / 2)
-            width = height * viewport.width / viewport.height
+            width = height * viewport.width / view_height
         if not (0 < width < 1e12 and 0 < height < 1e12):
             return False
         old_extents = (width, height)
         (pan_gain, orbit_gain, zoom_gain), (pan_x, pan_y, orbit_x, orbit_y), style, zoom_target = _camera_options
         if drag == 2:
             log_zoom = 0
-        anchor = (viewport.screenToView(adsk.core.Point2D.create(x, y))
-                  if log_zoom and zoom_target == 'cursor' else None)
-        offset = (anchor.x / viewport.width - .5, anchor.y / viewport.height - .5) if anchor else (0, 0)
+        anchor = cursor_offset = None
+        if log_zoom and zoom_target == 'cursor':
+            anchor = cursor_in_view(viewport, target_point, canvas, x, y)
+            if anchor is not None:
+                point = viewport.viewToModelSpace(anchor)
+                if point is not None:
+                    cursor_offset = zoom_anchor_on_target_plane(xyz(point), eye, target, ortho)
+                    if cursor_offset is not None and not math.hypot(*cursor_offset) <= math.hypot(width, height):
+                        cursor_offset = None
         pan = (dx * pan_gain * pan_x, dy * pan_gain * pan_y) if drag == 1 else (0, 0)
+        # Bound catch-up motion after a slow render, even at high sensitivity.
+        pan_length = math.hypot(*pan)
+        if pan_length > .075:
+            pan = (pan[0] * .075 / pan_length, pan[1] * .075 / pan_length)
         orbit = (dx * orbit_gain * orbit_x, dy * orbit_gain * orbit_y) if drag == 2 else (0, 0)
         eye, target, up, width, height = transform(
-            eye, target, up, width, height, offset, pan, orbit, log_zoom * zoom_gain, ortho,
-            orbit_up=_model_up if style == 'constrained' else None)
+            eye, target, up, width, height, (0, 0), pan, orbit, log_zoom * zoom_gain, ortho,
+            orbit_up=_model_up if style == 'constrained' else None, cursor_offset=cursor_offset)
         camera.isSmoothTransition = False
         camera.isFitView = False
         camera.eye = adsk.core.Point3D.create(*eye)
         camera.target = adsk.core.Point3D.create(*target)
-        camera.upVector = adsk.core.Vector3D.create(*up)
+        if drag == 2:
+            camera.upVector = adsk.core.Vector3D.create(*up)
         if ortho and log_zoom and not camera.setExtents(width, height):
             return False
         viewport.camera = camera
-        refreshed = viewport.refresh()
+        # Let Fusion present the camera change on its normal render schedule.
         if _diagnostics:
-            _refresh_count += int(refreshed)
             current = viewport.camera
             if (xyz(current.eye) != old_eye or xyz(current.target) != old_target or
                     (ortho and log_zoom and current.getExtents()[1:] != old_extents)):
                 _readback_changes += 1
-        return refreshed
+            if cursor_offset is not None:
+                projected = viewport.modelToViewSpace(adsk.core.Point3D.create(*(old_target + cursor_offset)))
+                if projected is not None:
+                    _cursor_zoom_updates += 1
+                    drift = math.hypot(projected.x - anchor.x, projected.y - anchor.y)
+                    _cursor_zoom_peak_drift = max(_cursor_zoom_peak_drift, drift)
+        return True
     except Exception:
         app.log('Trackpad CAD camera update failed.\n' + traceback.format_exc())
         return False
@@ -184,7 +230,7 @@ def bind(event, handler):
 
 
 def toggle():
-    global _camera_options, _diagnostics, _model_up, _readback_changes, _refresh_count
+    global _camera_options, _diagnostics, _model_up, _readback_changes, _cursor_zoom_updates, _cursor_zoom_peak_drift
     app = adsk.core.Application.get()
     report_diagnostics()
     if _native.cad_active():
@@ -197,7 +243,8 @@ def toggle():
     profile, backend, _camera_options, _diagnostics = read_profile()
     orientation = app.preferences.generalPreferences.defaultModelingOrientation
     _model_up = Y_UP if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation else Z_UP
-    _readback_changes = _refresh_count = 0
+    _readback_changes = _cursor_zoom_updates = 0
+    _cursor_zoom_peak_drift = 0.0
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
     if result:
@@ -292,7 +339,7 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-motion.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-viewport.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []

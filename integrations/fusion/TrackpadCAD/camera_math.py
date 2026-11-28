@@ -54,8 +54,21 @@ def constrained_orbit(back, right, model_up, yaw, pitch):
     return back, right
 
 
+def zoom_anchor_on_target_plane(point, eye, target, ortho):
+    """Intersect Fusion's cursor ray with the plane through the camera target."""
+    back = (eye - target).unit()
+    if ortho:
+        delta = point - target
+        return delta - back * delta.dot(back)
+    ray = point - eye
+    depth = ray.dot(back)
+    if abs(depth) < 1e-10:
+        return None
+    return eye - target + ray * ((target - eye).dot(back) / depth)
+
+
 def transform(eye, target, up, width, height, anchor, translation, orbit, log_zoom, ortho,
-              *, orbit_up=None):
+              *, orbit_up=None, cursor_offset=None):
     """Pan and orbit, then zoom about the target-plane point under the cursor."""
     offset = eye - target
     back = offset.unit()
@@ -76,7 +89,8 @@ def transform(eye, target, up, width, height, anchor, translation, orbit, log_zo
     # Trackpad Y and viewport Y increase downwards, while camera up points up.
     world_pan = right * (-translation[0] * width) + up * (translation[1] * width)
     factor = exp(-max(-0.35, min(0.35, log_zoom)))
-    cursor_offset = right * (anchor[0] * width) + up * (-anchor[1] * height)
+    if cursor_offset is None:
+        cursor_offset = right * (anchor[0] * width) + up * (-anchor[1] * height)
     target = target + world_pan + cursor_offset * (1 - factor)
     eye = target + offset * (1 if ortho else factor)
     return eye, target, up, width * factor, height * factor

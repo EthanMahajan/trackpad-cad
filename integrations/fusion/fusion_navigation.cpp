@@ -20,11 +20,12 @@ constexpr UINT_PTR sample_tick_id = 0x544346;
 constexpr UINT_PTR delivery_tick_id = 0x544347;
 constexpr int emergency_id = 0x5443;
 constexpr int sample_id = 0x5444;
+constexpr int pinch_sample_id = 0x5445;
 constexpr auto touchpad = static_cast<POINTER_INPUT_TYPE>(5);
 using Clock = std::chrono::steady_clock;
 using RegisterThread = BOOL (WINAPI*)(BOOL);
 using GetTouchpadFrame = BOOL (WINAPI*)(UINT32, UINT32*, POINTER_TOUCH_INFO*);
-using CameraUpdate = BOOL (*)(int, double, double, double, LONG, LONG);
+using CameraUpdate = BOOL (*)(int, double, double, double, HWND, LONG, LONG);
 struct SyntheticParams {
     POINTER_INPUT_TYPE type;
     ULONG count;
@@ -90,6 +91,8 @@ struct Counters {
     std::uint64_t shift_frames{};
     std::uint64_t camera_queue_peak_microseconds{};
     std::uint64_t camera_total_microseconds{};
+    std::uint64_t stale_input_frames{};
+    std::uint64_t stale_camera_batches{};
 };
 
 // Deliver Fusion's native mouse conventions to the same in-process window. The
@@ -207,13 +210,14 @@ cad::GestureSettings settings(Profile profile) {
     config.orbit.inertia.enabled = (profile.inertia_mask & 2) != 0;
     config.zoom.inertia.enabled = (profile.inertia_mask & 4) != 0;
     config.exclusive_orbit = true;
+    config.reject_pan_spikes = true;
     return config;
 }
 
 class Receiver {
 public:
     Receiver(HWND root, HWND canvas, RECT screen, Profile profile, CameraUpdate camera)
-        : window_(root), area_(screen), backend_(canvas, profile), engine_(settings(profile)),
+        : window_(root), canvas_(canvas), area_(screen), backend_(canvas, profile), engine_(settings(profile)),
           diagnostics_(profile.diagnostics != 0), camera_(camera) {}
 
     ~Receiver() { detach(); }
@@ -236,6 +240,7 @@ public:
         hotkey_ = true;
         if (diagnostics_) {
             sample_hotkey_ = RegisterHotKey(window_, sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11);
+            pinch_sample_hotkey_ = RegisterHotKey(window_, pinch_sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10);
         }
         // Thread registration is reference-counted, so disabling the bridge
         // restores Fusion's prior registration even if it already used the API.
@@ -274,6 +279,10 @@ public:
         if (sample_hotkey_) {
             UnregisterHotKey(window_, sample_id);
             sample_hotkey_ = false;
+        }
+        if (pinch_sample_hotkey_) {
+            UnregisterHotKey(window_, pinch_sample_id);
+            pinch_sample_hotkey_ = false;
         }
         for (auto& target : targets_) {
             if (target) {
@@ -361,10 +370,19 @@ private:
         }
         auto* self = reinterpret_cast<Receiver*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self && message == WM_INPUT) {
-            self->raw_.receive(reinterpret_cast<HRAWINPUT>(lp), self,
-                [](void* receiver, HANDLE device, const cad::Frame& frame) {
-                    static_cast<Receiver*>(receiver)->contact_frame(device, frame);
-                });
+            const auto age = GetTickCount() - static_cast<DWORD>(GetMessageTime());
+            if (age > 45 && age < 0x80000000) {
+                // A busy renderer can leave a backlog of old hardware reports.
+                // Resume from fresh contacts instead of replaying that movement.
+                ++self->counters_.stale_input_frames;
+                self->cancel_motion();
+                self->raw_contacts_ = 0;
+            } else {
+                self->raw_.receive(reinterpret_cast<HRAWINPUT>(lp), self,
+                    [](void* receiver, HANDLE device, const cad::Frame& frame) {
+                        static_cast<Receiver*>(receiver)->contact_frame(device, frame);
+                    });
+            }
         } else if (self && message == WM_INPUT_DEVICE_CHANGE) {
             const auto device = reinterpret_cast<HANDLE>(lp);
             self->raw_.device_change(wp, device);
@@ -617,8 +635,17 @@ private:
             return;
         }
         if (motion.translation.x != 0 || motion.translation.y != 0 || motion.log_zoom != 0) {
-            pending_motion_.add(motion);
+            const auto time = now();
+            drop_stale_camera_motion(time);
+            pending_motion_.add(motion, time);
             queue_camera();
+        }
+    }
+
+    void drop_stale_camera_motion(std::uint64_t time) {
+        if (pending_motion_.expired(time)) {
+            ++counters_.stale_camera_batches;
+            pending_motion_.clear();
         }
     }
 
@@ -652,6 +679,7 @@ private:
 
     void flush_camera() {
         sync_shift(shift_held());
+        drop_stale_camera_motion(now());
         if (!camera_ || pending_motion_.empty()) {
             return;
         }
@@ -665,11 +693,12 @@ private:
 
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
         const auto start = now();
-        const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, anchor_.x, anchor_.y);
+        const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, canvas_, anchor_.x, anchor_.y);
         const auto elapsed = now() - start;
         counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, elapsed);
         counters_.camera_total_microseconds += elapsed;
         if (applied) {
+            InvalidateRect(canvas_, nullptr, FALSE);
             ++counters_.camera_updates;
             counters_.pan_updates += drag == cad::Drag::pan && (motion.x != 0 || motion.y != 0);
             counters_.orbit_updates += drag == cad::Drag::orbit && (motion.x != 0 || motion.y != 0);
@@ -680,7 +709,7 @@ private:
         }
     }
 
-    void start_sample() {
+    void start_sample(bool pinch) {
         POINT cursor{};
         if (sample_device_ || !GetCursorPos(&cursor) || !in_view(cursor)) {
             counters_.synthetic_error = ERROR_INVALID_WINDOW_HANDLE;
@@ -693,6 +722,7 @@ private:
             counters_.synthetic_error = create ? GetLastError() : ERROR_PROC_NOT_FOUND;
             return;
         }
+        pinch_sample_ = pinch;
         sample_phase_ = -8;  // Let the test shortcut's modifiers return to their up state.
         if (!SetTimer(window_, sample_tick_id, 12, nullptr)) {
             counters_.synthetic_error = GetLastError();
@@ -723,8 +753,12 @@ private:
                 info.pointerFlags |= POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE;
             }
             info.dwTime = static_cast<DWORD>(1 + step * 12);
-            info.ptHimetricLocation = {2'500 + static_cast<LONG>(i) * 2'200 + 65 * step,
-                                       1'400 + 70 * step};
+            if (pinch_sample_) {
+                info.ptHimetricLocation = {5'000 + (i == 0 ? -1 : 1) * (1'100 + 32 * step), 2'800};
+            } else {
+                info.ptHimetricLocation = {2'500 + static_cast<LONG>(i) * 2'200 + 65 * step,
+                                           1'400 + 70 * step};
+            }
         }
         if (InjectSyntheticPointerInput(sample_device_, points.data(), static_cast<UINT32>(points.size()))) {
             ++counters_.synthetic_frames;
@@ -812,8 +846,8 @@ private:
             }
             break;
         case WM_HOTKEY:
-            if (wp == sample_id) {
-                start_sample();
+            if (wp == sample_id || wp == pinch_sample_id) {
+                start_sample(wp == pinch_sample_id);
                 return true;
             }
             if (wp == emergency_id) {
@@ -847,6 +881,7 @@ private:
     }
 
     HWND window_;
+    HWND canvas_;
     RECT area_;
     RegisterThread register_thread_{user32<RegisterThread>("RegisterTouchpadCapableThread", 2688)};
     GetTouchpadFrame get_frame_{user32<GetTouchpadFrame>("GetPointerFrameTouchpadInfo", 2693)};
@@ -868,6 +903,8 @@ private:
     bool registered_{};
     bool diagnostics_{};
     bool sample_hotkey_{};
+    bool pinch_sample_hotkey_{};
+    bool pinch_sample_{};
     HSYNTHETICPOINTERDEVICE sample_device_{};
     int sample_phase_{};
     inline static Receiver* listener_{};

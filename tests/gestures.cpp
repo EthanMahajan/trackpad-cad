@@ -103,6 +103,28 @@ int main() {
     delivery.add({cad::Drag::pan, {.03, .04}, 0});
     delivery.clear();
     check(delivery.empty(), "Shift can discard pending motion before the next frame");
+    delivery.add({cad::Drag::pan, {.03, .04}, 0}, 1'000);
+    delivery.add({cad::Drag::pan, {.02, .03}, 0}, 20'000);
+    check(!delivery.expired(46'000) && delivery.expired(46'001),
+          "Motion expiration uses the oldest pending sample");
+
+    auto filtered = settings();
+    filtered.reject_pan_spikes = true;
+    cad::GestureEngine fragile(filtered);
+    auto hardware_frame = frame(100'000, .40, .30);
+    hardware_frame.scan_time = 65'500;
+    fragile.update(hardware_frame);
+    hardware_frame = frame(100'000, .41, .31);
+    hardware_frame.scan_time = 34;
+    out = fragile.update(hardware_frame);
+    check(near(out.translation.x, .01) && near(out.translation.y, .01),
+          "Wrapped hardware timestamps distinguish reports arriving together");
+    hardware_frame = frame(101'000, .52, .31);
+    hardware_frame.scan_time = 104;
+    check(quiet(fragile.update(hardware_frame)), "A pan spike is rebased without moving the camera");
+    hardware_frame = frame(107'000, .53, .31);
+    hardware_frame.scan_time = 174;
+    check(near(fragile.update(hardware_frame).translation.x, .01), "Normal pan resumes after a spike");
 
     auto dominant = settings();
     dominant.arbitration = cad::Arbitration::dominant;

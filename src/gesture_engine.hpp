@@ -42,6 +42,7 @@ struct GestureSettings {
     double smoothing_speed{7.0};
     double velocity_window{0.045}; // Time constant for release velocity.
     bool exclusive_orbit{};        // Ignore separation while the orbit modifier is held.
+    bool reject_pan_spikes{};
 };
 
 struct Navigation {
@@ -73,6 +74,7 @@ private:
     GestureSettings settings_;
     std::optional<Pair> previous_;
     std::uint64_t previous_time_{};
+    std::optional<std::uint32_t> previous_scan_time_;
     Drag drag_{};
     Intent intent_{};
     Vector initial_center_{};

@@ -62,6 +62,7 @@ void GestureEngine::cancel() {
 void GestureEngine::rebase(const Pair& pair, const Frame& frame) {
     previous_ = pair;
     previous_time_ = frame.microseconds;
+    previous_scan_time_ = frame.scan_time;
     initial_center_ = pair.center;
     initial_distance_ = pair.distance;
     drag_ = frame.shift ? Drag::orbit : Drag::pan;
@@ -124,22 +125,38 @@ Navigation GestureEngine::update(const Frame& frame) {
                     std::max(std::hypot(a.x - b.x, a.y - b.y), minimum_separation)};
     const Drag drag = frame.shift ? Drag::orbit : Drag::pan;
     if (!previous_ || pair.first != previous_->first || pair.second != previous_->second ||
-        drag != drag_ || frame.microseconds <= previous_time_ ||
+        drag != drag_ || frame.microseconds < previous_time_ ||
         frame.microseconds - previous_time_ > maximum_gap) {
         rebase(pair, frame);
         return {};
     }
 
-    const double dt = (frame.microseconds - previous_time_) * 1e-6;
+    double dt = (frame.microseconds - previous_time_) * 1e-6;
+    if (frame.scan_time && previous_scan_time_) {
+        const auto ticks = static_cast<std::uint16_t>(*frame.scan_time - *previous_scan_time_);
+        // Precision Touchpad scan time is in 100-microsecond units. Reports
+        // processed in the same Windows dispatch still have distinct scans.
+        if (ticks > 0 && ticks <= maximum_gap / 100) {
+            dt = ticks * 0.0001;
+        }
+    }
+    if (dt <= 0) {
+        rebase(pair, frame);
+        return {};
+    }
     const bool allow_pinch = drag != Drag::orbit || !settings_.exclusive_orbit;
     Vector movement = pair.center - previous_->center;
     const double separation_travel = std::abs(pair.distance - previous_->distance) / 2;
     double zoom = allow_pinch ? std::log(pair.distance / previous_->distance) : 0;
     previous_ = pair;
     previous_time_ = frame.microseconds;
+    previous_scan_time_ = frame.scan_time;
 
     // Discontinuities are rebased before they can affect output or release velocity.
-    if (length(movement) > 0.16 || std::abs(zoom) > 0.5) {
+    const double pan_limit = settings_.reject_pan_spikes && drag == Drag::pan
+        ? std::min(.075, .025 + 3 * dt)
+        : .16;
+    if (length(movement) > pan_limit || std::abs(zoom) > 0.5) {
         rebase(pair, frame);
         return {};
     }
