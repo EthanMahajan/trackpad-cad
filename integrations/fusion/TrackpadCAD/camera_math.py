@@ -1,6 +1,6 @@
 """Camera movement in Fusion world units, independent of the Fusion runtime."""
 
-from math import cos, exp, hypot, sin
+from math import atan2, cos, exp, hypot, radians, sin
 from typing import NamedTuple
 
 
@@ -30,23 +30,48 @@ class Vec(NamedTuple):
         return self * (1 / hypot(*self))
 
 
+Y_UP = Vec(0, 1, 0)
+Z_UP = Vec(0, 0, 1)
+
+
 def rotate(vector, axis, angle):
     return (vector * cos(angle) + axis.cross(vector) * sin(angle) +
             axis * (axis.dot(vector) * (1 - cos(angle))))
 
 
-def transform(eye, target, up, width, height, anchor, translation, orbit, log_zoom, ortho):
-    """Pan and free orbit, then zoom about the target-plane point under the cursor."""
+def constrained_orbit(back, right, model_up, yaw, pitch):
+    vertical = back.dot(model_up)
+    horizontal = back - model_up * vertical
+    horizontal_length = hypot(*horizontal)
+    # When starting from a top or bottom view, use the current screen right
+    # to choose which way to leave the pole.
+    heading = horizontal.unit() if horizontal_length > 1e-10 else right.cross(model_up).unit()
+    heading = rotate(heading, model_up, -yaw)
+    limit = radians(89.9)
+    elevation = max(-limit, min(limit, atan2(vertical, horizontal_length) + pitch))
+    back = heading * cos(elevation) + model_up * sin(elevation)
+    right = model_up.cross(heading).unit()
+    return back, right
+
+
+def transform(eye, target, up, width, height, anchor, translation, orbit, log_zoom, ortho,
+              *, orbit_up=None):
+    """Pan and orbit, then zoom about the target-plane point under the cursor."""
     offset = eye - target
     back = offset.unit()
     right = up.cross(back).unit()
     up = back.cross(right)
     if orbit[0] or orbit[1]:
-        angle = hypot(*orbit)
-        axis = (right * -orbit[1] + up * -orbit[0]) * (1 / angle)
-        offset = rotate(offset, axis, angle)
-        right = rotate(right, axis, angle)
-        up = offset.unit().cross(right)
+        if orbit_up is None:
+            angle = hypot(*orbit)
+            axis = (right * -orbit[1] + up * -orbit[0]) * (1 / angle)
+            offset = rotate(offset, axis, angle)
+            right = rotate(right, axis, angle)
+            back = offset.unit()
+        else:
+            back, right = constrained_orbit(back, right, orbit_up, *orbit)
+            offset = back * hypot(*offset)
+        up = back.cross(right)
 
     # Trackpad Y and viewport Y increase downwards, while camera up points up.
     world_pan = right * (-translation[0] * width) + up * (translation[1] * width)
