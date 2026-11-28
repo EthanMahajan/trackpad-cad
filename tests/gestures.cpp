@@ -110,6 +110,10 @@ int main() {
     check(cad::camera_interval(0) == 16'668 && cad::camera_interval(12'000) == 24'000 &&
           cad::camera_interval(100'000) == 40'000,
           "Redraw pacing leaves input time between refreshes and has a bounded interval");
+    check(cad::camera_deadline(105'000, 5'000, 5'000) == 116'668 &&
+          cad::camera_deadline(112'000, 12'000, 12'000) == 124'000 &&
+          cad::camera_deadline(155'000, 55'000, 15'000) == 159'000,
+          "Fast frames keep their cadence and a render stall cannot trigger an immediate second refresh");
 
     auto filtered = settings();
     filtered.reject_pan_spikes = true;

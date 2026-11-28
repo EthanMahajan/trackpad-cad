@@ -94,6 +94,9 @@ struct Counters {
     std::uint64_t camera_total_microseconds{};
     std::uint64_t stale_input_frames{};
     std::uint64_t stale_camera_batches{};
+    std::uint64_t camera_updates_over_17ms{};
+    std::uint64_t camera_updates_over_33ms{};
+    std::uint64_t raw_decode_peak_microseconds{};
 };
 
 // Deliver Fusion's native mouse conventions to the same in-process window. The
@@ -219,7 +222,8 @@ class Receiver : public std::enable_shared_from_this<Receiver> {
 public:
     Receiver(HWND root, HWND canvas, RECT screen, Profile profile, CameraUpdate camera)
         : window_(root), canvas_(canvas), area_(screen), backend_(canvas, profile), engine_(settings(profile)),
-          diagnostics_(profile.diagnostics != 0), camera_(camera) {}
+          diagnostics_(profile.diagnostics != 0), camera_(camera),
+          camera_without_inertia_(camera && profile.inertia_mask == 0) {}
 
     ~Receiver() { detach(); }
 
@@ -298,7 +302,11 @@ public:
     }
 
     HWND window() const { return subclassed_ ? window_ : nullptr; }
-    Counters counters() const { return counters_; }
+    Counters counters() const {
+        auto snapshot = counters_;
+        snapshot.raw_decode_peak_microseconds = raw_.stats().peak_microseconds;
+        return snapshot;
+    }
 
 private:
     static constexpr auto raw_class = L"TrackpadCADFusionRawInput";
@@ -380,9 +388,13 @@ private:
                 // A busy renderer can leave a backlog of old hardware reports.
                 // Resume from fresh contacts instead of replaying that movement.
                 ++self->counters_.stale_input_frames;
-                self->cancel_motion();
-                self->raw_contacts_ = 0;
+                if (!self->discarding_stale_input_) {
+                    self->cancel_motion();
+                    self->raw_contacts_ = 0;
+                    self->discarding_stale_input_ = true;
+                }
             } else {
+                self->discarding_stale_input_ = false;
                 self->raw_.receive(reinterpret_cast<HRAWINPUT>(lp), self,
                     [](void* receiver, HANDLE device, const cad::Frame& frame) {
                         static_cast<Receiver*>(receiver)->contact_frame(device, frame);
@@ -427,7 +439,7 @@ private:
             }
             return;
         }
-        if (!in_view(anchor_)) {
+        if (!gesture_still_active()) {
             cancel_motion();
             return;
         }
@@ -447,21 +459,25 @@ private:
 
     void ensure_timer() {
         if (!ticking_) {
-            ticking_ = SetTimer(window_, tick_id, 9, nullptr) != 0;
+            // Camera-only gestures use this timer as a watchdog when inertia is off.
+            ticking_ = SetTimer(window_, tick_id, camera_without_inertia_ ? 50 : 10, nullptr) != 0;
         }
     }
 
     static LRESULT CALLBACK observe_queue(int code, WPARAM wp, LPARAM lp) {
         if (code == HC_ACTION && wp == PM_REMOVE && listener_) {
+            auto& event = *reinterpret_cast<MSG*>(lp);
+            const bool pointer = event.message == WM_POINTERDOWN || event.message == WM_POINTERUPDATE ||
+                event.message == WM_POINTERUP;
+            const bool ours = event.hwnd == listener_->window_ &&
+                (event.message == WM_HOTKEY || event.message == WM_TIMER);
+            if (!pointer && !ours) {
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
             const auto receiver = listener_->weak_from_this().lock();
             if (!receiver) {
                 return CallNextHookEx(nullptr, code, wp, lp);
             }
-            auto& event = *reinterpret_cast<MSG*>(lp);
-            const bool pointer = event.message == WM_POINTERDOWN || event.message == WM_POINTERUPDATE ||
-                event.message == WM_POINTERUP;
-            const bool ours = event.hwnd == receiver->window_ &&
-                (event.message == WM_HOTKEY || event.message == WM_TIMER);
             if (pointer && GetAncestor(event.hwnd, GA_ROOT) == receiver->window_) {
                 ++receiver->counters_.queued_pointers;
                 receiver->observe_target(event.hwnd);
@@ -537,6 +553,12 @@ private:
         return allowed;
     }
 
+    bool gesture_still_active() {
+        // The camera path rechecks the full hit test just before applying motion.
+        // Avoid calling WindowFromPoint and querying GUI state for every HID sample.
+        return camera_ ? GetForegroundWindow() == window_ : in_view(anchor_);
+    }
+
     bool pointer(UINT message, UINT32 id) {
         POINTER_INFO info{};
         if (!GetPointerInfo(id, &info) || info.pointerType != touchpad) {
@@ -567,7 +589,7 @@ private:
         }
         const bool consume = owned_;
         if (consume && pointer_drives_motion_ && !cancelled_) {
-            if (!in_view(anchor_)) {
+            if (!gesture_still_active()) {
                 ++counters_.interrupted_streams;
                 cancel_motion();
             } else if (message != WM_POINTERDOWN) {
@@ -673,13 +695,11 @@ private:
             return;
         }
         const auto time = now();
-        const auto minimum_interval = cad::camera_interval(camera_cost_);
-        const auto since_delivery = time - last_delivery_;
-        if (since_delivery < minimum_interval) {
+        if (time < next_delivery_) {
             if (delivery_timer_) {
                 return;
             }
-            const auto delay = static_cast<UINT>((minimum_interval - since_delivery + 999) / 1000);
+            const auto delay = static_cast<UINT>((next_delivery_ - time + 999) / 1000);
             delivery_timer_ = SetTimer(window_, delivery_tick_id, delay, nullptr) != 0;
             if (delivery_timer_) {
                 return;
@@ -703,7 +723,6 @@ private:
             return;
         }
         const auto motion = pending_motion_.take();
-        last_delivery_ = now();
         delivery_active_ = true;
         camera_command(motion.drag, motion.translation, motion.log_zoom);
         delivery_active_ = false;
@@ -713,11 +732,15 @@ private:
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
         const auto start = now();
         const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, canvas_, anchor_.x, anchor_.y);
-        const auto elapsed = now() - start;
+        const auto finished = now();
+        const auto elapsed = finished - start;
         counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, elapsed);
         counters_.camera_total_microseconds += elapsed;
+        counters_.camera_updates_over_17ms += elapsed >= 16'667;
+        counters_.camera_updates_over_33ms += elapsed >= 33'333;
         if (applied) {
             camera_cost_ = camera_cost_ == 0 ? elapsed : (3 * camera_cost_ + elapsed) / 4;
+            next_delivery_ = cad::camera_deadline(finished, elapsed, camera_cost_);
             ++counters_.camera_updates;
             counters_.pan_updates += drag == cad::Drag::pan && (motion.x != 0 || motion.y != 0);
             counters_.orbit_updates += drag == cad::Drag::orbit && (motion.x != 0 || motion.y != 0);
@@ -934,6 +957,7 @@ private:
     inline static Receiver* listener_{};
     HHOOK queue_hook_{};
     CameraUpdate camera_{};
+    bool camera_without_inertia_{};
     POINT anchor_{};
     cad::CameraMotion pending_motion_;
     cad::RawTouchpad raw_;
@@ -942,9 +966,10 @@ private:
     std::size_t raw_contacts_{};
     bool raw_class_registered_{};
     bool raw_owned_{};
+    bool discarding_stale_input_{};
     UINT motion_message_{};
     std::uint64_t posted_at_{};
-    std::uint64_t last_delivery_{};
+    std::uint64_t next_delivery_{};
     std::uint64_t camera_cost_{};
     bool post_pending_{};
     bool delivery_timer_{};

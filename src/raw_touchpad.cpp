@@ -176,7 +176,10 @@ RawTouchpad::Device& RawTouchpad::discover(HANDLE handle) {
         const auto x = axis(axis_x);
         const auto y = axis(axis_y);
         if (x != values.end() && y != values.end() && button(tip)) {
-            device.slots.push_back({value.LinkCollection, value.ReportID, *x, *y, button(confidence)});
+            const double width = physical_extent(*x);
+            const double height = physical_extent(*y);
+            const double aspect = width > 0 && height > 0 && x->Units == y->Units ? height / width : 1.0;
+            device.slots.push_back({value.LinkCollection, value.ReportID, *x, *y, aspect, button(confidence)});
         }
     }
     // Link indices reflect descriptor order. Value capabilities need not.
@@ -188,13 +191,24 @@ RawTouchpad::Device& RawTouchpad::discover(HANDLE handle) {
 
 void RawTouchpad::receive(HRAWINPUT input, void* context, Receiver receiver) {
     const auto started = Clock::now();
-    UINT size{};
-    if (GetRawInputData(input, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 ||
-        size < offsetof(RAWINPUT, data.hid.bRawData)) {
-        return;
+    const auto read = [&] {
+        auto capacity = static_cast<UINT>(buffer_.size());
+        return GetRawInputData(input, RID_INPUT, buffer_.data(), &capacity, sizeof(RAWINPUTHEADER));
+    };
+    if (buffer_.empty()) {
+        buffer_.resize(512);
     }
-    buffer_.resize(size);
-    if (GetRawInputData(input, RID_INPUT, buffer_.data(), &size, sizeof(RAWINPUTHEADER)) != size) {
+    auto size = read();
+    if (size == UINT(-1)) {
+        UINT required{};
+        if (GetRawInputData(input, RID_INPUT, nullptr, &required, sizeof(RAWINPUTHEADER)) != 0 ||
+            required <= buffer_.size()) {
+            return;
+        }
+        buffer_.resize(required);
+        size = read();
+    }
+    if (size == UINT(-1) || size < offsetof(RAWINPUT, data.hid.bRawData) || size > buffer_.size()) {
         return;
     }
     const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer_.data());
@@ -242,11 +256,7 @@ void RawTouchpad::receive(HRAWINPUT input, void* context, Receiver receiver) {
             const auto has_button = [&](USHORT button) {
                 return std::find(pressed, pressed + pressed_count, button) != pressed + pressed_count;
             };
-            const double width = physical_extent(slot.x);
-            const double height = physical_extent(slot.y);
-            const double aspect = width > 0 && height > 0 && slot.x.Units == slot.y.Units
-                ? height / width : 1.0;
-            contacts[slots++] = {*id, normalized(*x, slot.x), normalized(*y, slot.y) * aspect,
+            contacts[slots++] = {*id, normalized(*x, slot.x), normalized(*y, slot.y) * slot.aspect,
                                  has_button(tip), !slot.confidence || has_button(confidence)};
         }
         if (slots == 0 && *total != 0) {

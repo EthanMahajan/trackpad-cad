@@ -13,7 +13,7 @@ class Vec(NamedTuple):
         return Vec(self.x + other.x, self.y + other.y, self.z + other.z)
 
     def __sub__(self, other):
-        return self + other * -1
+        return Vec(self.x - other.x, self.y - other.y, self.z - other.z)
 
     def __mul__(self, scale):
         return Vec(self.x * scale, self.y * scale, self.z * scale)
@@ -35,8 +35,9 @@ Z_UP = Vec(0, 0, 1)
 
 
 def rotate(vector, axis, angle):
-    return (vector * cos(angle) + axis.cross(vector) * sin(angle) +
-            axis * (axis.dot(vector) * (1 - cos(angle))))
+    cosine = cos(angle)
+    return (vector * cosine + axis.cross(vector) * sin(angle) +
+            axis * (axis.dot(vector) * (1 - cosine)))
 
 
 def constrained_orbit(back, right, model_up, yaw, pitch):
@@ -56,7 +57,8 @@ def constrained_orbit(back, right, model_up, yaw, pitch):
 
 def zoom_anchor_on_target_plane(point, eye, target, ortho):
     """Intersect Fusion's cursor ray with the plane through the camera target."""
-    back = (eye - target).unit()
+    offset = eye - target
+    back = offset.unit()
     if ortho:
         delta = point - target
         return delta - back * delta.dot(back)
@@ -64,7 +66,7 @@ def zoom_anchor_on_target_plane(point, eye, target, ortho):
     depth = ray.dot(back)
     if abs(depth) < 1e-10:
         return None
-    return eye - target + ray * ((target - eye).dot(back) / depth)
+    return offset - ray * (offset.dot(back) / depth)
 
 
 def transform(eye, target, up, width, height, anchor, translation, orbit, log_zoom, ortho,
@@ -87,10 +89,14 @@ def transform(eye, target, up, width, height, anchor, translation, orbit, log_zo
         up = back.cross(right)
 
     # Trackpad Y and viewport Y increase downwards, while camera up points up.
-    world_pan = right * (-translation[0] * width) + up * (translation[1] * width)
+    if translation[0] or translation[1]:
+        world_pan = right * (-translation[0] * width) + up * (translation[1] * width)
+        target = target + world_pan
+    if not log_zoom:
+        return target + offset, target, up, width, height
     factor = exp(-max(-0.35, min(0.35, log_zoom)))
     if cursor_offset is None:
         cursor_offset = right * (anchor[0] * width) + up * (-anchor[1] * height)
-    target = target + world_pan + cursor_offset * (1 - factor)
+    target = target + cursor_offset * (1 - factor)
     eye = target + offset * (1 if ortho else factor)
     return eye, target, up, width * factor, height * factor

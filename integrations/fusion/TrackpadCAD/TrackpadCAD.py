@@ -4,6 +4,7 @@ import ctypes
 import json
 import math
 from pathlib import Path
+from time import perf_counter_ns
 import traceback
 from ctypes import wintypes
 
@@ -37,6 +38,7 @@ _resume_requested = False
 _resume_event_registered = False
 _readback_changes = 0
 _viewport_refreshes = 0
+_scene_update_peak_us = 0
 _cursor_zoom_updates = 0
 _cursor_zoom_peak_drift = 0.0
 
@@ -54,7 +56,8 @@ class Counters(ctypes.Structure):
         'synthetic_error', 'camera_peak_microseconds', 'queued_pointers', 'frame_query_failures',
         'frame_query_error', 'interrupted_streams', 'raw_available', 'raw_frames', 'raw_gestures',
         'pan_updates', 'orbit_updates', 'zoom_updates', 'shift_frames', 'camera_queue_peak_microseconds',
-        'camera_total_microseconds', 'stale_input_frames', 'stale_camera_batches')]
+        'camera_total_microseconds', 'stale_input_frames', 'stale_camera_batches',
+        'camera_updates_over_17ms', 'camera_updates_over_33ms', 'raw_decode_peak_microseconds')]
 
 
 class Profile(ctypes.Structure):
@@ -123,6 +126,7 @@ def report_diagnostics():
     values['active'] = bool(_native.cad_active())
     values['camera_readback_changes'] = _readback_changes
     values['viewport_refreshes'] = _viewport_refreshes
+    values['scene_update_peak_microseconds'] = _scene_update_peak_us
     values['cursor_zoom_updates'] = _cursor_zoom_updates
     values['cursor_zoom_peak_drift_pixels'] = _cursor_zoom_peak_drift
     try:
@@ -162,6 +166,7 @@ def cursor_in_view(viewport, target, canvas, x, y):
 @CameraUpdate
 def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
+    global _scene_update_peak_us
     app = adsk.core.Application.get()
     try:
         viewport = app.activeViewport
@@ -193,29 +198,34 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
                     cursor_offset = zoom_anchor_on_target_plane(xyz(point), eye, target, ortho)
                     if cursor_offset is not None and not math.hypot(*cursor_offset) <= math.hypot(width, height):
                         cursor_offset = None
-        pan = (dx * pan_gain * pan_x, dy * pan_gain * pan_y) if drag == 1 else (0, 0)
-        # Bound catch-up motion after a slow render, even at high sensitivity.
-        pan_length = math.hypot(*pan)
-        if pan_length > .075:
-            pan = (pan[0] * .075 / pan_length, pan[1] * .075 / pan_length)
+        pan = (0, 0)
+        if drag == 1:
+            pan = (dx * pan_gain * pan_x, dy * pan_gain * pan_y)
+            # Bound catch-up motion after a slow render, even at high sensitivity.
+            pan_length = math.hypot(*pan)
+            if pan_length > .075:
+                pan = (pan[0] * .075 / pan_length, pan[1] * .075 / pan_length)
         orbit = (dx * orbit_gain * orbit_x, dy * orbit_gain * orbit_y) if drag == 2 else (0, 0)
         eye, target, up, width, height = transform(
             eye, target, up, width, height, (0, 0), pan, orbit, log_zoom * zoom_gain, ortho,
             orbit_up=_model_up if style == 'constrained' else None, cursor_offset=cursor_offset)
         camera.isSmoothTransition = False
-        camera.isFitView = False
-        camera.eye = adsk.core.Point3D.create(*eye)
-        camera.target = adsk.core.Point3D.create(*target)
+        if eye != old_eye:
+            camera.eye = adsk.core.Point3D.create(*eye)
+        if target != old_target:
+            camera.target = adsk.core.Point3D.create(*target)
         if drag == 2:
             camera.upVector = adsk.core.Vector3D.create(*up)
         if ortho and log_zoom and not camera.setExtents(width, height):
             return False
+        scene_started = perf_counter_ns() if _diagnostics else None
         viewport.camera = camera
         # A Win32 paint can update hover highlights without redrawing Fusion's
         # scene. Refresh explicitly after each coalesced camera update.
         if not viewport.refresh():
             return False
-        if _diagnostics:
+        if _diagnostics and scene_started is not None:
+            _scene_update_peak_us = max(_scene_update_peak_us, (perf_counter_ns() - scene_started) // 1000)
             _viewport_refreshes += 1
             current = viewport.camera
             if (xyz(current.eye) != old_eye or xyz(current.target) != old_target or
@@ -242,6 +252,7 @@ def bind(event, handler):
 def attach_view(app):
     global _camera_options, _diagnostics, _model_up
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
+    global _scene_update_peak_us
     workspace = app.userInterface.activeWorkspace
     viewport = app.activeViewport
     if (not workspace or workspace.id != DESIGN_WORKSPACE_ID or not viewport or
@@ -251,6 +262,7 @@ def attach_view(app):
     orientation = app.preferences.generalPreferences.defaultModelingOrientation
     _model_up = Y_UP if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation else Z_UP
     _readback_changes = _viewport_refreshes = _cursor_zoom_updates = 0
+    _scene_update_peak_us = 0
     _cursor_zoom_peak_drift = 0.0
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
@@ -393,7 +405,7 @@ def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-scene.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-timing.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []

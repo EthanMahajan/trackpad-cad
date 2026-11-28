@@ -12,6 +12,15 @@ constexpr std::uint64_t camera_interval(std::uint64_t refresh_cost) {
     return std::clamp(refresh_cost, std::uint64_t{8'334}, std::uint64_t{20'000}) * 2;
 }
 
+constexpr std::uint64_t camera_deadline(std::uint64_t finished, std::uint64_t elapsed,
+                                         std::uint64_t estimated_cost) {
+    // A single slow refresh can use up the entire predicted interval.
+    // Still leave the UI a chance to process input before the next redraw.
+    constexpr std::uint64_t input_gap = 4'000;
+    const auto interval = camera_interval(estimated_cost);
+    return finished + std::max(input_gap, interval - std::min(elapsed, interval));
+}
+
 class CameraMotion {
 public:
     void add(const Navigation& motion, std::uint64_t now = 0) {

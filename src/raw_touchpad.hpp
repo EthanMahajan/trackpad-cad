@@ -35,6 +35,7 @@ private:
         UCHAR report_id{};
         HIDP_VALUE_CAPS x{};
         HIDP_VALUE_CAPS y{};
+        double aspect{1.0};
         bool confidence{};
     };
     struct Device {
