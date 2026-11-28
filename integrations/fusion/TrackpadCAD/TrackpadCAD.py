@@ -14,6 +14,8 @@ from .camera_math import Vec, Y_UP, Z_UP, transform, zoom_anchor_on_target_plane
 
 COMMAND_ID = 'TrackpadCADNavigationToggle'
 SETTINGS_ID = 'TrackpadCADNavigationSettings'
+RESUME_EVENT_ID = 'TrackpadCADResumeNavigation'
+DESIGN_WORKSPACE_ID = 'FusionSolidEnvironment'
 HERE = Path(__file__).resolve().parent
 PROFILE_FILE = HERE / 'profile.json'
 SENSITIVITY_FIELDS = (
@@ -31,7 +33,10 @@ _execute = None
 _camera_options = None
 _model_up = Z_UP
 _diagnostics = False
+_resume_requested = False
+_resume_event_registered = False
 _readback_changes = 0
+_viewport_refreshes = 0
 _cursor_zoom_updates = 0
 _cursor_zoom_peak_drift = 0.0
 
@@ -117,6 +122,7 @@ def report_diagnostics():
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
     values['active'] = bool(_native.cad_active())
     values['camera_readback_changes'] = _readback_changes
+    values['viewport_refreshes'] = _viewport_refreshes
     values['cursor_zoom_updates'] = _cursor_zoom_updates
     values['cursor_zoom_peak_drift_pixels'] = _cursor_zoom_peak_drift
     try:
@@ -155,7 +161,7 @@ def cursor_in_view(viewport, target, canvas, x, y):
 
 @CameraUpdate
 def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
-    global _readback_changes, _cursor_zoom_updates, _cursor_zoom_peak_drift
+    global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
     app = adsk.core.Application.get()
     try:
         viewport = app.activeViewport
@@ -205,8 +211,12 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
         if ortho and log_zoom and not camera.setExtents(width, height):
             return False
         viewport.camera = camera
-        # Let Fusion present the camera change on its normal render schedule.
+        # A Win32 paint can update hover highlights without redrawing Fusion's
+        # scene. Refresh explicitly after each coalesced camera update.
+        if not viewport.refresh():
+            return False
         if _diagnostics:
+            _viewport_refreshes += 1
             current = viewport.camera
             if (xyz(current.eye) != old_eye or xyz(current.target) != old_target or
                     (ortho and log_zoom and current.getExtents()[1:] != old_extents)):
@@ -229,21 +239,18 @@ def bind(event, handler):
     _bindings.append((event, handler))
 
 
-def toggle():
-    global _camera_options, _diagnostics, _model_up, _readback_changes, _cursor_zoom_updates, _cursor_zoom_peak_drift
-    app = adsk.core.Application.get()
-    report_diagnostics()
-    if _native.cad_active():
-        _native.cad_detach()
-        app.log('Trackpad CAD disabled.')
-        return
+def attach_view(app):
+    global _camera_options, _diagnostics, _model_up
+    global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
+    workspace = app.userInterface.activeWorkspace
     viewport = app.activeViewport
-    if viewport is None or viewport.width < 200 or viewport.height < 200:
+    if (not workspace or workspace.id != DESIGN_WORKSPACE_ID or not viewport or
+            viewport.width < 200 or viewport.height < 200):
         raise RuntimeError('Open a Design viewport before enabling Trackpad CAD.')
     profile, backend, _camera_options, _diagnostics = read_profile()
     orientation = app.preferences.generalPreferences.defaultModelingOrientation
     _model_up = Y_UP if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation else Z_UP
-    _readback_changes = _cursor_zoom_updates = 0
+    _readback_changes = _viewport_refreshes = _cursor_zoom_updates = 0
     _cursor_zoom_peak_drift = 0.0
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
@@ -251,6 +258,18 @@ def toggle():
         raise RuntimeError(f'Could not attach to the Fusion viewport. Windows error {result}.')
     report_diagnostics()
     app.log(f'Trackpad CAD enabled ({backend}) in the central Fusion viewport. Ctrl+Alt+F12 disables it.')
+
+
+def toggle():
+    global _resume_requested
+    app = adsk.core.Application.get()
+    _resume_requested = False
+    if _native.cad_active():
+        report_diagnostics()
+        _native.cad_detach()
+        app.log('Trackpad CAD disabled.')
+    else:
+        attach_view(app)
 
 
 class ToggleExecuted(adsk.core.CommandEventHandler):
@@ -318,10 +337,45 @@ class SettingsCreated(adsk.core.CommandCreatedEventHandler):
             adsk.core.Application.get().userInterface.messageBox(str(error), 'Trackpad CAD Settings')
 
 
-class DocumentChanged(adsk.core.DocumentEventHandler):
+class DocumentDeactivating(adsk.core.DocumentEventHandler):
     def notify(self, args):
-        if _native is not None:
+        global _resume_requested
+        if _native is not None and _native.cad_active():
+            _resume_requested = True
+            report_diagnostics()
             _native.cad_detach()
+
+
+def request_resume():
+    if _resume_requested:
+        adsk.core.Application.get().fireCustomEvent(RESUME_EVENT_ID)
+
+
+class DocumentActivated(adsk.core.DocumentEventHandler):
+    def notify(self, args):
+        request_resume()
+
+
+class WorkspaceActivated(adsk.core.WorkspaceEventHandler):
+    def notify(self, args):
+        request_resume()
+
+
+class ResumeNavigation(adsk.core.CustomEventHandler):
+    def notify(self, args):
+        global _resume_requested
+        if not _resume_requested or _native is None:
+            return
+        app = adsk.core.Application.get()
+        workspace = app.userInterface.activeWorkspace
+        if not workspace or workspace.id != DESIGN_WORKSPACE_ID:
+            return
+        try:
+            if not _native.cad_active():
+                attach_view(app)
+            _resume_requested = False
+        except Exception as error:
+            app.log(f'Trackpad CAD could not resume on this tab. {error}')
 
 
 def add_control(ui, panel, command_id, name, description, created, *, promote=False):
@@ -335,11 +389,11 @@ def add_control(ui, panel, command_id, name, description, created, *, promote=Fa
 
 
 def run(context):
-    global _native, _execute
+    global _native, _execute, _resume_event_registered
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
-        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-viewport.dll'))
+        _native = ctypes.CDLL(str(HERE / 'fusion-navigation-scene.dll'))
         _native.cad_attach.argtypes = [ctypes.POINTER(Profile), CameraUpdate]
         _native.cad_attach.restype = wintypes.DWORD
         _native.cad_detach.argtypes = []
@@ -348,7 +402,7 @@ def run(context):
         _native.cad_active.restype = wintypes.BOOL
         _native.cad_counters.argtypes = [ctypes.POINTER(Counters)]
         _native.cad_counters.restype = None
-        workspace = ui.workspaces.itemById('FusionSolidEnvironment')
+        workspace = ui.workspaces.itemById(DESIGN_WORKSPACE_ID)
         panel = workspace.toolbarPanels.itemById('SolidScriptsAddinsPanel') if workspace else None
         if panel is None:
             raise RuntimeError('Fusion’s Design Utilities panel is unavailable.')
@@ -357,20 +411,31 @@ def run(context):
                     'Enable navigation in the central Design viewport.', ToggleCreated(), promote=True)
         add_control(ui, panel, SETTINGS_ID, 'Trackpad CAD Settings',
                     'Set the orbit style, zoom target, and gesture sensitivity.', SettingsCreated())
-        bind(app.documentDeactivating, DocumentChanged())
+        resume_event = app.registerCustomEvent(RESUME_EVENT_ID)
+        if resume_event is None:
+            raise RuntimeError('Fusion could not register the navigation resume event.')
+        _resume_event_registered = True
+        bind(resume_event, ResumeNavigation())
+        bind(app.documentDeactivating, DocumentDeactivating())
+        bind(app.documentActivated, DocumentActivated())
+        bind(ui.workspaceActivated, WorkspaceActivated())
     except Exception:
         stop(context)
         ui.messageBox(traceback.format_exc(), 'Trackpad CAD')
 
 
 def stop(context):
-    global _native, _execute
+    global _native, _execute, _resume_requested, _resume_event_registered
+    _resume_requested = False
     if _native is not None and hasattr(_native, 'cad_detach'):
         report_diagnostics()
         _native.cad_detach()
     while _bindings:
         event, handler = _bindings.pop()
         event.remove(handler)
+    if _resume_event_registered:
+        adsk.core.Application.get().unregisterCustomEvent(RESUME_EVENT_ID)
+        _resume_event_registered = False
     while _controls:
         _controls.pop().deleteMe()
     while _definitions:

@@ -44,7 +44,7 @@ Replay reports accumulated pan, orbit, and zoom travel and CPU time per frame. `
 1. Assemble a local package with `cmake --install build --config Release --prefix build/package`. Copy its `TrackpadCAD` folder into `%APPDATA%\Autodesk\Autodesk Fusion 360\API\AddIns`.
 2. In an open Design document, press **Shift+S**, find **TrackpadCAD**, and switch **Run** on. Leave **Run on Startup** unchecked while evaluating the prototype.
 3. Close the manager and select **Utilities → Add-Ins → Toggle Trackpad CAD**. Put the pointer in the center of the design canvas. Try a diagonal two-finger swipe, hold Shift mid-swipe for orbit, and pinch to zoom. Use the **Fusion** mouse setup in Fusion preferences.
-4. **Ctrl+Alt+F12** disables the bridge. The toolbar command also toggles it. Re-enable after changing documents or resizing the canvas window. To uninstall, stop the add-in and remove its folder after closing Fusion.
+4. **Ctrl+Alt+F12** disables the bridge. The toolbar command also toggles it. While enabled, navigation follows the active Design tab. Re-enable after resizing the canvas window. To uninstall, stop the add-in and remove its folder after closing Fusion.
 
 Open **Utilities → Add-Ins → Trackpad CAD Settings** to choose **Constrained** or **Free** orbit, set **Zoom target** to **Mouse pointer** or **View center**, and adjust pan, orbit, and zoom sensitivity for the camera backend. Each sensitivity is shown as a percentage of its default. **OK** applies and saves the settings immediately. Constrained orbit keeps the scene upright using Fusion’s Y-up or Z-up preference. Shift exclusively orbits around the camera target. Releasing Shift restores pan and pinch.
 
@@ -59,7 +59,7 @@ Set `diagnostics` to true to capture aggregate pointer, camera timing, readback,
 | SolidWorks, Onshape | Input conventions investigated. No backend enabled. |
 | FreeCAD, SolidCraft | Future integrations. |
 
-The bridge targets the center of the Design canvas. It prefers raw physical contacts for movement and uses Windows pointer messages to consume duplicate native gestures. If Fusion already owns the Raw Input registration, the bridge leaves it in place and uses the pointer stream for movement. Native mouse messages stay inside Fusion. The native backend interleaves drag and wheel output and accumulates fractions between whole wheel detents. Geometry-based and last-selection pivots are unavailable. The application has no driver, system-wide input filter, or startup registration.
+The bridge targets the center of the Design canvas. It prefers raw physical contacts for movement and uses Windows pointer messages to consume duplicate native gestures. If Fusion already owns the Raw Input registration, the bridge leaves it in place and uses the pointer stream for movement. Camera changes are coalesced and refreshed at a pace that leaves Fusion time to process input. Native mouse messages stay inside Fusion. The native backend interleaves drag and wheel output and accumulates fractions between whole wheel detents. Geometry-based and last-selection pivots are unavailable. The application has no driver, system-wide input filter, or startup registration.
 
 ## Backend development
 

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -214,7 +215,7 @@ cad::GestureSettings settings(Profile profile) {
     return config;
 }
 
-class Receiver {
+class Receiver : public std::enable_shared_from_this<Receiver> {
 public:
     Receiver(HWND root, HWND canvas, RECT screen, Profile profile, CameraUpdate camera)
         : window_(root), canvas_(canvas), area_(screen), backend_(canvas, profile), engine_(settings(profile)),
@@ -370,6 +371,10 @@ private:
         }
         auto* self = reinterpret_cast<Receiver*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self && message == WM_INPUT) {
+            const auto keep_alive = self->weak_from_this().lock();
+            if (!keep_alive) {
+                return DefWindowProcW(hwnd, message, wp, lp);
+            }
             const auto age = GetTickCount() - static_cast<DWORD>(GetMessageTime());
             if (age > 45 && age < 0x80000000) {
                 // A busy renderer can leave a backlog of old hardware reports.
@@ -448,15 +453,19 @@ private:
 
     static LRESULT CALLBACK observe_queue(int code, WPARAM wp, LPARAM lp) {
         if (code == HC_ACTION && wp == PM_REMOVE && listener_) {
+            const auto receiver = listener_->weak_from_this().lock();
+            if (!receiver) {
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
             auto& event = *reinterpret_cast<MSG*>(lp);
             const bool pointer = event.message == WM_POINTERDOWN || event.message == WM_POINTERUPDATE ||
                 event.message == WM_POINTERUP;
-            const bool ours = event.hwnd == listener_->window_ &&
+            const bool ours = event.hwnd == receiver->window_ &&
                 (event.message == WM_HOTKEY || event.message == WM_TIMER);
-            if (pointer && GetAncestor(event.hwnd, GA_ROOT) == listener_->window_) {
-                ++listener_->counters_.queued_pointers;
-                listener_->observe_target(event.hwnd);
-            } else if (ours && listener_->handle(event.message, event.wParam)) {
+            if (pointer && GetAncestor(event.hwnd, GA_ROOT) == receiver->window_) {
+                ++receiver->counters_.queued_pointers;
+                receiver->observe_target(event.hwnd);
+            } else if (ours && receiver->handle(event.message, event.wParam)) {
                 event.message = WM_NULL;
                 event.wParam = 0;
                 event.lParam = 0;
@@ -466,7 +475,12 @@ private:
     }
 
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto& receiver = *reinterpret_cast<Receiver*>(data);
+        // Fusion can process a tab-change event while refreshing the viewport.
+        const auto keep_alive = reinterpret_cast<Receiver*>(data)->weak_from_this().lock();
+        if (!keep_alive) {
+            return DefSubclassProc(window, message, wp, lp);
+        }
+        auto& receiver = *keep_alive;
         if (window != receiver.window_) {
             if (message == WM_NCDESTROY) {
                 auto target = std::find(receiver.targets_.begin(), receiver.targets_.end(), window);
@@ -476,10 +490,15 @@ private:
                 RemoveWindowSubclass(window, dispatch, subclass_id);
                 receiver.cancel_motion();
             }
-            if (message == WM_SIZE || message == WM_DPICHANGED || message == WM_NCDESTROY ||
+            if (message == WM_SIZE || message == WM_MOVE || message == WM_DPICHANGED || message == WM_NCDESTROY ||
                 message == WM_TIMER || message == WM_HOTKEY) {
                 return DefSubclassProc(window, message, wp, lp);
             }
+        }
+        if (message == WM_KILLFOCUS &&
+            GetAncestor(reinterpret_cast<HWND>(wp), GA_ROOT) == receiver.window_) {
+            // Focus can move between Fusion's canvas layers during a gesture.
+            return DefSubclassProc(window, message, wp, lp);
         }
         if (!receiver.backend_.emitting() && receiver.handle(message, wp)) {
             return 0;
@@ -650,11 +669,11 @@ private:
     }
 
     void queue_camera() {
-        if (post_pending_ || delivery_active_ || pending_motion_.empty()) {
+        if (!subclassed_ || post_pending_ || delivery_active_ || pending_motion_.empty()) {
             return;
         }
         const auto time = now();
-        constexpr std::uint64_t minimum_interval = 11'000;
+        const auto minimum_interval = cad::camera_interval(camera_cost_);
         const auto since_delivery = time - last_delivery_;
         if (since_delivery < minimum_interval) {
             if (delivery_timer_) {
@@ -698,7 +717,7 @@ private:
         counters_.camera_peak_microseconds = std::max(counters_.camera_peak_microseconds, elapsed);
         counters_.camera_total_microseconds += elapsed;
         if (applied) {
-            InvalidateRect(canvas_, nullptr, FALSE);
+            camera_cost_ = camera_cost_ == 0 ? elapsed : (3 * camera_cost_ + elapsed) / 4;
             ++counters_.camera_updates;
             counters_.pan_updates += drag == cad::Drag::pan && (motion.x != 0 || motion.y != 0);
             counters_.orbit_updates += drag == cad::Drag::orbit && (motion.x != 0 || motion.y != 0);
@@ -863,13 +882,18 @@ private:
         case WM_CANCELMODE:
             cancel_motion();
             break;
-        case WM_POINTERCAPTURECHANGED:
-            if (pointer_drives_motion_) {
-                cancel_motion();
+        case WM_POINTERCAPTURECHANGED: {
+            const auto end = held_.begin() + held_count_;
+            if (std::find(held_.begin(), end, GET_POINTERID_WPARAM(wp)) != end) {
+                if (pointer_drives_motion_) {
+                    cancel_motion();
+                }
+                held_count_ = 0;
+                owned_ = false;
+                pointer_drives_motion_ = false;
             }
-            held_count_ = 0;
-            owned_ = false;
             break;
+        }
         case WM_SIZE:
         case WM_MOVE:
         case WM_DPICHANGED:
@@ -921,6 +945,7 @@ private:
     UINT motion_message_{};
     std::uint64_t posted_at_{};
     std::uint64_t last_delivery_{};
+    std::uint64_t camera_cost_{};
     bool post_pending_{};
     bool delivery_timer_{};
     bool delivery_active_{};
@@ -929,7 +954,14 @@ private:
 
 // Fusion's stop handler owns cleanup. Avoid User32 calls under the DLL loader
 // lock during process teardown.
-Receiver* receiver{};
+std::shared_ptr<Receiver>* receiver{};
+
+void clear_receiver() {
+    const std::unique_ptr<std::shared_ptr<Receiver>> previous(std::exchange(receiver, nullptr));
+    if (previous) {
+        (*previous)->detach();
+    }
+}
 }  // namespace
 
 extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, CameraUpdate camera) noexcept {
@@ -962,10 +994,10 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
         return ERROR_INVALID_WINDOW_HANDLE;
     }
     try {
-        delete receiver;
-        receiver = nullptr;
-        auto candidate = std::make_unique<Receiver>(window, canvas, area, *profile, camera);
-        const DWORD result = candidate->attach();
+        clear_receiver();
+        auto candidate = std::make_unique<std::shared_ptr<Receiver>>(
+            std::make_shared<Receiver>(window, canvas, area, *profile, camera));
+        const DWORD result = (*candidate)->attach();
         if (result == ERROR_SUCCESS) {
             receiver = candidate.release();
         }
@@ -976,16 +1008,15 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
 }
 
 extern "C" __declspec(dllexport) void cad_detach() noexcept {
-    delete receiver;
-    receiver = nullptr;
+    clear_receiver();
 }
 
 extern "C" __declspec(dllexport) BOOL cad_active() noexcept {
-    return receiver && receiver->window();
+    return receiver && (*receiver)->window();
 }
 
 extern "C" __declspec(dllexport) void cad_counters(Counters* counters) noexcept {
     if (counters) {
-        *counters = receiver ? receiver->counters() : Counters{};
+        *counters = receiver ? (*receiver)->counters() : Counters{};
     }
 }

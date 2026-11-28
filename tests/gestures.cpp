@@ -107,6 +107,9 @@ int main() {
     delivery.add({cad::Drag::pan, {.02, .03}, 0}, 20'000);
     check(!delivery.expired(46'000) && delivery.expired(46'001),
           "Motion expiration uses the oldest pending sample");
+    check(cad::camera_interval(0) == 16'668 && cad::camera_interval(12'000) == 24'000 &&
+          cad::camera_interval(100'000) == 40'000,
+          "Redraw pacing leaves input time between refreshes and has a bounded interval");
 
     auto filtered = settings();
     filtered.reject_pan_spikes = true;

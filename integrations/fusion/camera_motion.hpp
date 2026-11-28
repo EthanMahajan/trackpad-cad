@@ -2,9 +2,15 @@
 
 #include "gesture_engine.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace cad {
+
+// Leave Fusion time to process new input between full viewport redraws.
+constexpr std::uint64_t camera_interval(std::uint64_t refresh_cost) {
+    return std::clamp(refresh_cost, std::uint64_t{8'334}, std::uint64_t{20'000}) * 2;
+}
 
 class CameraMotion {
 public:
