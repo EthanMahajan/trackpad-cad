@@ -68,6 +68,8 @@ struct Profile {
     int diagnostics;
 };
 
+bool viewport_suspended{};
+
 struct Counters {
     std::uint64_t pointer_messages{};
     std::uint64_t accepted_frames{};
@@ -226,10 +228,10 @@ cad::GestureSettings settings(Profile profile) {
 
 class Receiver : public std::enable_shared_from_this<Receiver> {
 public:
-    Receiver(HWND root, HWND canvas, RECT screen, Profile profile, CameraUpdate camera)
+    Receiver(HWND root, HWND canvas, RECT screen, Profile profile, CameraUpdate camera, bool exact_view = false)
         : window_(root), canvas_(canvas), area_(screen), backend_(canvas, profile), engine_(settings(profile)),
           diagnostics_(profile.diagnostics != 0), camera_(camera),
-          camera_without_inertia_(camera && profile.inertia_mask == 0) {}
+          camera_without_inertia_(camera && profile.inertia_mask == 0), exact_view_(exact_view) {}
 
     ~Receiver() { detach(); }
 
@@ -245,14 +247,15 @@ public:
             return ERROR_NOT_SUPPORTED;
         }
         subclassed_ = true;
-        if (!RegisterHotKey(window_, emergency_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12)) {
+        constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        hotkey_ = RegisterHotKey(window_, emergency_id, mods, exact_view_ ? VK_F8 : VK_F12);
+        if (!hotkey_ && !exact_view_) {
             return GetLastError();
         }
-        hotkey_ = true;
         if (diagnostics_) {
-            sample_hotkey_ = RegisterHotKey(window_, sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11);
-            pinch_sample_hotkey_ = RegisterHotKey(window_, pinch_sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F10);
-            orbit_sample_hotkey_ = RegisterHotKey(window_, orbit_sample_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F9);
+            sample_hotkey_ = RegisterHotKey(window_, sample_id, mods, exact_view_ ? VK_F7 : VK_F11);
+            pinch_sample_hotkey_ = RegisterHotKey(window_, pinch_sample_id, mods, exact_view_ ? VK_F6 : VK_F10);
+            orbit_sample_hotkey_ = RegisterHotKey(window_, orbit_sample_id, mods, exact_view_ ? VK_F5 : VK_F9);
         }
         // Thread registration is reference-counted, so disabling the bridge
         // restores Fusion's prior registration even if it already used the API.
@@ -440,6 +443,9 @@ private:
     }
 
     void contact_frame(HANDLE device, const cad::Frame& frame) {
+        if (exact_view_) {
+            last_raw_frame_ = frame.microseconds;
+        }
         if (sample_device_ || pointer_drives_motion_) {
             return;
         }
@@ -451,7 +457,11 @@ private:
         for (std::size_t i = 0; i < frame.count; ++i) {
             down += frame.contacts[i].down;
         }
-        if (!raw_owned_ && down == 2 && raw_contacts_ != 2) {
+        if (exact_view_ && down && !raw_contacts_ && !raw_owned_ && !owned_) {
+            // First contact cancels coasting before Windows recognizes a gesture.
+            cancel_motion();
+        }
+        if (!raw_owned_ && down == 2 && (exact_view_ ? owned_ && !cancelled_ : raw_contacts_ != 2)) {
             POINT cursor{};
             raw_owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
             if (raw_owned_) {
@@ -465,6 +475,9 @@ private:
             if (down) {
                 engine_.cancel();
             }
+            return;
+        }
+        if (exact_view_ && !owned_ && down == 2) {
             return;
         }
         if (!gesture_still_active()) {
@@ -506,7 +519,9 @@ private:
             if (!receiver) {
                 return CallNextHookEx(nullptr, code, wp, lp);
             }
-            if (pointer && GetAncestor(event.hwnd, GA_ROOT) == receiver->window_) {
+            if (pointer && GetAncestor(event.hwnd, GA_ROOT) == receiver->window_ &&
+                (!receiver->exact_view_ || receiver->viewport_window(event.hwnd) ||
+                 IsChild(event.hwnd, receiver->canvas_))) {
                 ++receiver->counters_.queued_pointers;
                 receiver->observe_target(event.hwnd);
             } else if (ours && receiver->handle(event.message, event.wParam)) {
@@ -566,8 +581,12 @@ private:
              GetAncestor(window, GA_ROOTOWNER) == window_));
     }
 
+    bool viewport_window(HWND hit) const {
+        return hit && (hit == canvas_ || IsChild(canvas_, hit));
+    }
+
     bool in_view(POINT screen, bool check_start = false) {
-        if (!PtInRect(&area_, screen)) {
+        if (!(exact_view_ ? viewport_window(WindowFromPoint(screen)) : PtInRect(&area_, screen))) {
             counters_.out_of_bounds += check_start;
             return false;
         }
@@ -575,13 +594,13 @@ private:
         // A Fusion-owned feature palette can have focus while the enabled
         // design canvas remains interactive. The hit must still be in the
         // design window itself, so the palette keeps its own scroll input.
-        if (!owns_focus(foreground) || GetAncestor(WindowFromPoint(screen), GA_ROOT) != window_) {
+        if (!owns_focus(foreground) || (!exact_view_ && GetAncestor(WindowFromPoint(screen), GA_ROOT) != window_)) {
             counters_.other_window += check_start;
             return false;
         }
         GUITHREADINFO context{};
         context.cbSize = sizeof(context);
-        const bool allowed = IsWindowEnabled(window_) &&
+        const bool allowed = IsWindowEnabled(window_) && (!exact_view_ || IsWindowEnabled(canvas_)) &&
             GetGUIThreadInfo(GetCurrentThreadId(), &context) &&
             !(context.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) &&
             !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000) &&
@@ -612,7 +631,8 @@ private:
             owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
             cancelled_ = false;
             if (owned_) {
-                pointer_drives_motion_ = !counters_.raw_available || sample_device_;
+                const bool recent_raw = !exact_view_ || (last_raw_frame_ && now() - last_raw_frame_ < 100'000);
+                pointer_drives_motion_ = !counters_.raw_available || !recent_raw || sample_device_;
                 if (pointer_drives_motion_) {
                     cancel_motion();
                     cancelled_ = false;
@@ -960,6 +980,9 @@ private:
                 return true;
             }
             if (wp == emergency_id) {
+                if (exact_view_) {
+                    viewport_suspended = true;
+                }
                 detach();
                 return true;
             }
@@ -972,10 +995,17 @@ private:
         case WM_CANCELMODE:
             cancel_motion();
             break;
+        case WM_ACTIVATEAPP:
+            if (exact_view_ && !wp) {
+                stop_sample();
+                cancel_motion();
+                restart_pointer_on_down_ = true;
+            }
+            break;
         case WM_POINTERCAPTURECHANGED: {
             const auto end = held_.begin() + held_count_;
             if (std::find(held_.begin(), end, GET_POINTERID_WPARAM(wp)) != end) {
-                if (pointer_drives_motion_) {
+                if (pointer_drives_motion_ || exact_view_) {
                     cancel_motion();
                 }
                 held_count_ = 0;
@@ -987,6 +1017,11 @@ private:
         case WM_SIZE:
         case WM_MOVE:
         case WM_DPICHANGED:
+            if (exact_view_) {
+                cancel_motion();
+                break;
+            }
+            [[fallthrough]];
         case WM_NCDESTROY:
             detach();
             break;
@@ -1007,6 +1042,7 @@ private:
     std::optional<UINT32> last_frame_;
     HANDLE last_device_{};
     std::uint64_t last_input_{};
+    std::uint64_t last_raw_frame_{};
     bool last_shift_{};
     bool owned_{};
     bool pointer_drives_motion_{};
@@ -1027,6 +1063,7 @@ private:
     HHOOK queue_hook_{};
     CameraUpdate camera_{};
     bool camera_without_inertia_{};
+    bool exact_view_{};
     POINT anchor_{};
     cad::CameraMotion pending_motion_;
     cad::RawTouchpad raw_;
@@ -1055,6 +1092,22 @@ void clear_receiver() {
     const std::unique_ptr<std::shared_ptr<Receiver>> previous(std::exchange(receiver, nullptr));
     if (previous) {
         (*previous)->detach();
+    }
+}
+
+DWORD attach_receiver(HWND root, HWND canvas, RECT area, const Profile& profile, CameraUpdate camera,
+                      bool exact_view = false) {
+    try {
+        clear_receiver();
+        auto candidate = std::make_unique<std::shared_ptr<Receiver>>(
+            std::make_shared<Receiver>(root, canvas, area, profile, camera, exact_view));
+        const DWORD result = (*candidate)->attach();
+        if (result == ERROR_SUCCESS) {
+            receiver = candidate.release();
+        }
+        return result;
+    } catch (...) {
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
 }
 }  // namespace
@@ -1088,18 +1141,30 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
         GetWindowThreadProcessId(canvas, nullptr) != GetCurrentThreadId()) {
         return ERROR_INVALID_WINDOW_HANDLE;
     }
-    try {
-        clear_receiver();
-        auto candidate = std::make_unique<std::shared_ptr<Receiver>>(
-            std::make_shared<Receiver>(window, canvas, area, *profile, camera));
-        const DWORD result = (*candidate)->attach();
-        if (result == ERROR_SUCCESS) {
-            receiver = candidate.release();
-        }
-        return result;
-    } catch (...) {
-        return ERROR_NOT_ENOUGH_MEMORY;
+    return attach_receiver(window, canvas, area, *profile, camera);
+}
+
+extern "C" __declspec(dllexport) DWORD cad_attach_viewport(HWND canvas, DWORD inertia_mask, BOOL diagnostics,
+                                                         CameraUpdate camera) noexcept {
+    if (viewport_suspended) {
+        return ERROR_CANCELLED;
     }
+    if (!camera || inertia_mask > 7) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    const HWND root = GetAncestor(canvas, GA_ROOT);
+    const auto thread = GetCurrentThreadId();
+    if (!root || root == canvas || GetWindowThreadProcessId(canvas, nullptr) != thread ||
+        GetWindowThreadProcessId(root, nullptr) != thread) {
+        return ERROR_INVALID_WINDOW_HANDLE;
+    }
+    const Profile profile{1, 1, 1, 14, static_cast<int>(cad::Arbitration::adaptive),
+                          static_cast<int>(inertia_mask), diagnostics};
+    return attach_receiver(root, canvas, {}, profile, camera, true);
+}
+
+extern "C" __declspec(dllexport) void cad_reset_viewport_suspend() noexcept {
+    viewport_suspended = false;
 }
 
 extern "C" __declspec(dllexport) void cad_detach() noexcept {
@@ -1122,5 +1187,19 @@ extern "C" __declspec(dllexport) void cad_command_boundary() noexcept {
 extern "C" __declspec(dllexport) void cad_counters(Counters* counters) noexcept {
     if (counters) {
         *counters = receiver ? (*receiver)->counters() : Counters{};
+    }
+}
+
+struct NavigationStats {
+    std::uint64_t raw_frames, pointer_frames, claimed, updates, failures, pan, orbit, zoom;
+    std::uint64_t peak_camera_us, stale_input, stale_motion;
+};
+
+extern "C" __declspec(dllexport) void cad_navigation_stats(NavigationStats* stats) noexcept {
+    if (stats) {
+        const auto counts = receiver ? (*receiver)->counters() : Counters{};
+        *stats = {counts.raw_frames, counts.accepted_frames, counts.claimed_gestures, counts.camera_updates,
+                  counts.camera_failures, counts.pan_updates, counts.orbit_updates, counts.zoom_updates,
+                  counts.camera_peak_microseconds, counts.stale_input_frames, counts.stale_camera_batches};
     }
 }
