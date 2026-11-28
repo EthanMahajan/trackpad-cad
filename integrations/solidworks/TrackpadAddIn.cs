@@ -7,13 +7,24 @@ using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swpublished;
 
 [assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.1.0")]
 
 namespace TrackpadCAD
 {
     [ComVisible(true)]
+    [Guid("A405924E-C5A8-49BC-B31D-E405A59E1E09")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    public interface ITrackpadCommands
+    {
+        [DispId(1)]
+        void ShowSettings();
+    }
+
+    [ComVisible(true)]
     [Guid("B144E3E1-8D6D-4AD5-8E22-E08989171609")]
     [ClassInterface(ClassInterfaceType.None)]
-    public sealed class TrackpadAddIn : ISwAddin
+    [ComDefaultInterface(typeof(ITrackpadCommands))]
+    public sealed class TrackpadAddIn : ISwAddin, ITrackpadCommands
     {
         private ISldWorks app;
         private DSldWorksEvents_Event events;
@@ -28,6 +39,10 @@ namespace TrackpadCAD
         private long lastReportedUpdates;
         private long peakRedrawTicks;
         private static IntPtr nativeModule;
+        private const int SettingsGroupId = 100;
+        private ICommandManager commands;
+        private NavigationSettings settings = NavigationSettings.Defaults;
+        private bool settingsOpen;
 
         private static readonly string DiagnosticsDirectory = Path.Combine(
             System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "TrackpadCAD");
@@ -46,12 +61,14 @@ namespace TrackpadCAD
                 }
                 app = (ISldWorks)application;
                 events = (DSldWorksEvents_Event)application;
+                settings = NavigationSettings.Load();
                 camera = ApplyCamera;
                 suspended = false;
                 nextViewCheck = 0;
                 Native.cad_reset_viewport_suspend();
                 events.ActiveDocChangeNotify += ActiveDocumentChanged;
                 events.OnIdleNotify += Idle;
+                InstallSettingsMenu(cookie);
                 Report("connected");
                 return true;
             }
@@ -84,6 +101,7 @@ namespace TrackpadCAD
             }
             finally
             {
+                RemoveSettingsMenu();
                 if (nativeModule != IntPtr.Zero)
                     DetachViewport();
                 app = null;
@@ -91,6 +109,86 @@ namespace TrackpadCAD
                 // The CLR caches its P/Invoke entry points across add-in reloads.
                 GC.KeepAlive(camera);
                 camera = null;
+            }
+        }
+
+        private void InstallSettingsMenu(int cookie)
+        {
+            try
+            {
+                if (!app.SetAddinCallbackInfo2(0, this, cookie))
+                    throw new InvalidOperationException("SOLIDWORKS declined the settings callback.");
+
+                commands = app.GetCommandManager(cookie);
+                int error = 0;
+                var group = commands.CreateCommandGroup2(SettingsGroupId, "TrackpadCAD",
+                    "Trackpad navigation", "", -1, false, ref error);
+                if (group == null)
+                    throw new InvalidOperationException("Cannot create the TrackpadCAD menu (error " + error + ").");
+
+                const int menuOnly = 1; // swCommandItemType_e.swMenuItem
+                if (group.AddCommandItem2("Settings...", -1, "Configure trackpad navigation",
+                    "TrackpadCAD Settings", -1, "ShowSettings", "", 1, menuOnly) < 0)
+                    throw new InvalidOperationException("Cannot add the TrackpadCAD Settings command.");
+
+                group.HasMenu = true;
+                group.HasToolbar = false;
+                if (!group.Activate())
+                    throw new InvalidOperationException("Cannot activate the TrackpadCAD menu.");
+
+                Report("settings menu ready");
+            }
+            catch (Exception ex)
+            {
+                Report("settings menu failed: " + ex.Message);
+                Trace.TraceError("TrackpadCAD SOLIDWORKS settings menu failed: {0}", ex);
+                RemoveSettingsMenu();
+            }
+        }
+
+        private void RemoveSettingsMenu()
+        {
+            var manager = commands;
+            commands = null;
+            if (manager == null)
+                return;
+
+            try
+            {
+                manager.RemoveCommandGroup2(SettingsGroupId, true);
+            }
+            catch (COMException ex)
+            {
+                Trace.TraceWarning("TrackpadCAD SOLIDWORKS settings menu cleanup failed: {0}", ex);
+            }
+        }
+
+        public void ShowSettings()
+        {
+            if (app == null || settingsOpen)
+                return;
+
+            settingsOpen = true;
+            try
+            {
+                var owner = new DialogOwner(new IntPtr(app.IFrameObject().GetHWndx64()));
+                using (var dialog = new SettingsDialog(settings, updated =>
+                {
+                    updated.Save();
+                    settings = updated;
+                }))
+                {
+                    dialog.ShowDialog(owner);
+                }
+            }
+            catch (Exception ex)
+            {
+                Report("settings dialog failed: " + ex.Message);
+                Trace.TraceError("TrackpadCAD SOLIDWORKS settings dialog failed: {0}", ex);
+            }
+            finally
+            {
+                settingsOpen = false;
             }
         }
 
@@ -176,7 +274,7 @@ namespace TrackpadCAD
 
         private int ApplyCamera(int drag, double x, double y, double logZoom, IntPtr canvas, int anchorX, int anchorY)
         {
-            if (app == null || view == null || canvas != viewport || applying)
+            if (app == null || view == null || canvas != viewport || applying || settingsOpen)
                 return 0;
             applying = true;
             try
@@ -188,7 +286,7 @@ namespace TrackpadCAD
                     nextViewCheck = 0;
                     return 0;
                 }
-                SolidWorksCamera.Apply(active, drag, x, y, logZoom);
+                SolidWorksCamera.Apply(active, drag, x, y, logZoom, settings);
                 long redrawStarted = diagnostics ? Stopwatch.GetTimestamp() : 0;
                 active.GraphicsRedraw(null);
                 if (diagnostics)
@@ -239,15 +337,22 @@ namespace TrackpadCAD
 
     internal static class SolidWorksCamera
     {
-        internal static void Apply(IModelView view, int drag, double x, double y, double logZoom)
+        internal static void Apply(IModelView view, int drag, double x, double y, double logZoom,
+                                   NavigationSettings settings)
         {
             // Semantic distances are normalized to approximately 100 mm of finger travel.
             if (drag == 2 && (x != 0 || y != 0))
-                view.RotateAboutCenter(Limit(y * 3.0, 0.35), Limit(x * 3.0, 0.35));
+            {
+                double gain = 3.0 * settings.OrbitPercent / 100 * (settings.ReverseOrbit ? -1 : 1);
+                view.RotateAboutCenter(Limit(y * gain, 0.35), Limit(x * gain, 0.35));
+            }
             if (drag == 1 && (x != 0 || y != 0))
-                view.TranslateBy(Limit(x * 1.5, 0.25), Limit(y * -1.5, 0.25));
+            {
+                double gain = 1.5 * settings.PanPercent / 100;
+                view.TranslateBy(Limit(x * gain, 0.25), Limit(-y * gain, 0.25));
+            }
             if (logZoom != 0)
-                view.ZoomByFactor(Math.Exp(Limit(logZoom, 0.35)));
+                view.ZoomByFactor(Math.Exp(Limit(logZoom * settings.ZoomPercent / 100, 0.35)));
         }
 
         private static double Limit(double value, double magnitude)

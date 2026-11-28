@@ -76,7 +76,9 @@ cmake --install build --config Release --prefix build/package
 
 Close SOLIDWORKS and run the staged `SolidWorks\Install-DevelopmentAddIn.ps1 -Action Install` from elevated, 64-bit Windows PowerShell. It registers the add-in and copies its files to `%ProgramFiles%\TrackpadCAD\SolidWorks`. Start SOLIDWORKS normally and enable **TrackpadCAD (Development)** in **Tools → Add-Ins** for the current session. Use `-Action Remove` with SOLIDWORKS closed to unregister and remove the development build.
 
-On an open part or assembly, use two-finger drag to pan, Shift + two-finger drag to rotate about the view center, and pinch for centered zoom. **Ctrl+Alt+F8** disables TrackpadCAD for the session. Toggle the add-in off and back on in **Tools → Add-Ins** to re-enable it. Drawings use normal SOLIDWORKS navigation. The development build uses fixed tuning and center-based camera operations. Cursor-anchored zoom, native automatic pivot, and alternate orbit pivots remain open.
+On an open part or assembly, use two-finger drag to pan, Shift + two-finger drag to rotate about the view center, and pinch for centered zoom. Open **Tools → TrackpadCAD → Settings...** to adjust pan, orbit, and zoom sensitivity from 25% to 400%, or reverse orbit direction. **Reset Defaults** restores the original tuning in the dialog. **OK** saves the settings for your Windows user and applies them immediately.
+
+**Ctrl+Alt+F8** disables TrackpadCAD for the session. Toggle the add-in off and back on in **Tools → Add-Ins** to re-enable it. Drawings use normal SOLIDWORKS navigation. Cursor-anchored zoom, native automatic pivot, and alternate orbit pivots remain open.
 
 For diagnostics, create the empty file `%LOCALAPPDATA%\TrackpadCAD\solidworks-diagnostics.enabled` before loading the add-in. It enables aggregate counters in `solidworks-navigation.log` in the same folder and three synthetic trials. With the pointer over the viewport, **Ctrl+Alt+F7** pans, **Ctrl+Alt+F6** pinches, and **Ctrl+Alt+F5** orbits. Remove the marker and reload to stop logging.
 
