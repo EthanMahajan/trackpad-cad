@@ -7,7 +7,7 @@ using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swpublished;
 
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.1.0")]
+[assembly: AssemblyFileVersion("0.1.2.0")]
 
 namespace TrackpadCAD
 {
@@ -43,6 +43,9 @@ namespace TrackpadCAD
         private ICommandManager commands;
         private NavigationSettings settings = NavigationSettings.Defaults;
         private bool settingsOpen;
+        private readonly SolidWorksOrbit orbit = new SolidWorksOrbit();
+        private IMathUtility math;
+        private ulong orbitGesture;
 
         private static readonly string DiagnosticsDirectory = Path.Combine(
             System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData), "TrackpadCAD");
@@ -60,6 +63,7 @@ namespace TrackpadCAD
                         throw new System.ComponentModel.Win32Exception();
                 }
                 app = (ISldWorks)application;
+                math = app.IGetMathUtility();
                 events = (DSldWorksEvents_Event)application;
                 settings = NavigationSettings.Load();
                 camera = ApplyCamera;
@@ -105,6 +109,7 @@ namespace TrackpadCAD
                 if (nativeModule != IntPtr.Zero)
                     DetachViewport();
                 app = null;
+                math = null;
                 // Keep the native module loaded for the lifetime of the host.
                 // The CLR caches its P/Invoke entry points across add-in reloads.
                 GC.KeepAlive(camera);
@@ -176,6 +181,7 @@ namespace TrackpadCAD
                 {
                     updated.Save();
                     settings = updated;
+                    orbit.Reset();
                 }))
                 {
                     dialog.ShowDialog(owner);
@@ -270,6 +276,8 @@ namespace TrackpadCAD
             Native.cad_detach();
             view = null;
             viewport = IntPtr.Zero;
+            orbit.Reset();
+            orbitGesture = 0;
         }
 
         private int ApplyCamera(int drag, double x, double y, double logZoom, IntPtr canvas, int anchorX, int anchorY)
@@ -286,7 +294,17 @@ namespace TrackpadCAD
                     nextViewCheck = 0;
                     return 0;
                 }
-                SolidWorksCamera.Apply(active, drag, x, y, logZoom, settings);
+                if (drag == 2 && (x != 0 || y != 0))
+                {
+                    var gesture = Native.cad_viewport_gesture_id();
+                    if (orbitGesture != gesture)
+                        orbit.Reset();
+                    orbitGesture = gesture;
+                    double gain = 3.0 * settings.OrbitPercent / 100 * (settings.ReverseOrbit ? -1 : 1);
+                    orbit.Apply(document, active, math, settings, SolidWorksCamera.Limit(x * gain, 0.35),
+                        SolidWorksCamera.Limit(y * gain, 0.35));
+                }
+                SolidWorksCamera.ApplyPanAndZoom(active, drag, x, y, logZoom, settings);
                 long redrawStarted = diagnostics ? Stopwatch.GetTimestamp() : 0;
                 active.GraphicsRedraw(null);
                 if (diagnostics)
@@ -337,15 +355,10 @@ namespace TrackpadCAD
 
     internal static class SolidWorksCamera
     {
-        internal static void Apply(IModelView view, int drag, double x, double y, double logZoom,
+        internal static void ApplyPanAndZoom(IModelView view, int drag, double x, double y, double logZoom,
                                    NavigationSettings settings)
         {
             // Semantic distances are normalized to approximately 100 mm of finger travel.
-            if (drag == 2 && (x != 0 || y != 0))
-            {
-                double gain = 3.0 * settings.OrbitPercent / 100 * (settings.ReverseOrbit ? -1 : 1);
-                view.RotateAboutCenter(Limit(y * gain, 0.35), Limit(x * gain, 0.35));
-            }
             if (drag == 1 && (x != 0 || y != 0))
             {
                 double gain = 1.5 * settings.PanPercent / 100;
@@ -355,7 +368,7 @@ namespace TrackpadCAD
                 view.ZoomByFactor(Math.Exp(Limit(logZoom * settings.ZoomPercent / 100, 0.35)));
         }
 
-        private static double Limit(double value, double magnitude)
+        internal static double Limit(double value, double magnitude)
         {
             return Math.Max(-magnitude, Math.Min(value, magnitude));
         }
@@ -391,6 +404,9 @@ namespace TrackpadCAD
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int cad_active();
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern ulong cad_viewport_gesture_id();
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void cad_navigation_stats(out NavigationStats stats);

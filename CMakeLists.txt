@@ -64,8 +64,10 @@ if(WIN32)
         endforeach()
         set(solidworks_source "${CMAKE_CURRENT_SOURCE_DIR}/integrations/solidworks/TrackpadAddIn.cs")
         set(solidworks_settings "${CMAKE_CURRENT_SOURCE_DIR}/integrations/solidworks/NavigationSettings.cs")
+        set(solidworks_orbit "${CMAKE_CURRENT_SOURCE_DIR}/integrations/solidworks/SolidWorksOrbit.cs")
         cmake_path(NATIVE_PATH solidworks_source solidworks_source_native)
         cmake_path(NATIVE_PATH solidworks_settings solidworks_settings_native)
+        cmake_path(NATIVE_PATH solidworks_orbit solidworks_orbit_native)
         set(solidworks_output "${CMAKE_CURRENT_BINARY_DIR}/SolidWorks/$<CONFIG>")
         set(solidworks_addin "${solidworks_output}/TrackpadCAD.SolidWorks.dll")
         set(solidworks_bridge "${solidworks_output}/trackpad-navigation.dll")
@@ -75,8 +77,9 @@ if(WIN32)
                     /target:library /platform:x64 "/out:${solidworks_addin}"
                     "/reference:${solidworks_model_api},System.Windows.Forms.dll,System.Drawing.dll"
                     "/link:${solidworks_addin_api}" "${solidworks_source_native}" "${solidworks_settings_native}"
+                    "${solidworks_orbit_native}"
             COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:fusion-navigation>" "${solidworks_bridge}"
-            DEPENDS fusion-navigation "${solidworks_source}" "${solidworks_settings}"
+            DEPENDS fusion-navigation "${solidworks_source}" "${solidworks_settings}" "${solidworks_orbit}"
                     "${solidworks_model_api}" "${solidworks_addin_api}"
             VERBATIM)
         add_custom_target(solidworks-addin ALL DEPENDS "${solidworks_addin}" "${solidworks_bridge}")

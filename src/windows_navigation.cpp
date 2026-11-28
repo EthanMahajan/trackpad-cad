@@ -339,6 +339,8 @@ public:
         return snapshot;
     }
 
+    std::uint64_t gesture_id() const { return counters_.claimed_gestures; }
+
 private:
     static constexpr auto raw_class = L"TrackpadCADFusionRawInput";
 
@@ -1173,6 +1175,10 @@ extern "C" __declspec(dllexport) void cad_detach() noexcept {
 
 extern "C" __declspec(dllexport) BOOL cad_active() noexcept {
     return receiver && (*receiver)->window();
+}
+
+extern "C" __declspec(dllexport) std::uint64_t cad_viewport_gesture_id() noexcept {
+    return receiver ? (*receiver)->gesture_id() : 0;
 }
 
 extern "C" __declspec(dllexport) void cad_command_boundary() noexcept {
