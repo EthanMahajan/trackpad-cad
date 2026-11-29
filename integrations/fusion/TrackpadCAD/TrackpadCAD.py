@@ -9,8 +9,14 @@ import traceback
 from ctypes import wintypes
 
 import adsk.core
+import adsk.fusion
 
 from .camera_math import Vec, Y_UP, Z_UP, transform, zoom_anchor_on_target_plane
+from .navigation_settings import (
+    CURVE_CHOICES, CURVE_DEFAULTS, CURVE_IDS, CURVE_RANGES, DIRECTION_FIELDS, ORBIT_CENTERS,
+    ORBIT_STYLES, SENSITIVITY_FIELDS, ZOOM_TARGETS, camera_options, response_options,
+)
+from .orbit_picking import visible_orbit_pivot
 
 
 COMMAND_ID = 'TrackpadCADNavigationToggle'
@@ -19,13 +25,7 @@ RESUME_EVENT_ID = 'TrackpadCADResumeNavigation'
 DESIGN_WORKSPACE_ID = 'FusionSolidEnvironment'
 HERE = Path(__file__).resolve().parent
 PROFILE_FILE = HERE / 'profile.json'
-SENSITIVITY_FIELDS = (
-    ('camera_pan_gain', 'Pan speed (%)', 1.05),
-    ('camera_orbit_radians', 'Orbit speed (%)', 3.4),
-    ('camera_zoom_gain', 'Zoom speed (%)', 1.15),
-)
-ORBIT_STYLES = {'Constrained': 'constrained', 'Free': 'free'}
-ZOOM_TARGETS = {'Mouse pointer': 'cursor', 'View center': 'center'}
+ORBIT_AXES = {'constrained_y': Y_UP, 'constrained_z': Z_UP}
 _bindings = []
 _native = None
 _controls = []
@@ -33,6 +33,8 @@ _definitions = []
 _execute = None
 _camera_options = None
 _model_up = Z_UP
+_orbit_gesture = None
+_orbit_pivot = None
 _diagnostics = False
 _resume_requested = False
 _resume_event_registered = False
@@ -42,6 +44,9 @@ _viewport_refreshes = 0
 _scene_update_peak_us = 0
 _cursor_zoom_updates = 0
 _cursor_zoom_peak_drift = 0.0
+_orbit_pick_hits = 0
+_orbit_pick_peak_us = 0
+_orbit_pivot_peak_drift = 0.0
 
 CameraUpdate = ctypes.CFUNCTYPE(wintypes.BOOL, ctypes.c_int, ctypes.c_double, ctypes.c_double,
                                ctypes.c_double, wintypes.HWND, wintypes.LONG, wintypes.LONG)
@@ -75,31 +80,23 @@ class Profile(ctypes.Structure):
     ]
 
 
+class SpeedCurve(ctypes.Structure):
+    _fields_ = [('style', ctypes.c_int), ('midpoint', ctypes.c_double),
+                ('growth', ctypes.c_double), ('limit', ctypes.c_double)]
+
+
 def read_settings():
     return json.loads(PROFILE_FILE.read_text(encoding='utf-8'))
 
 
-def camera_options(data):
-    gains = tuple(float(data[key]) for key, _, _ in SENSITIVITY_FIELDS)
-    if any(not math.isfinite(gain) or gain == 0 or abs(gain) > 20 for gain in gains):
-        raise ValueError('Camera gains must be finite, nonzero and within ±20')
-    directions = []
-    for key in ('invert_pan_x', 'invert_pan_y', 'invert_orbit_x', 'invert_orbit_y'):
-        inverted = data.get(key, False)
-        if not isinstance(inverted, bool):
-            raise ValueError(f'{key} must be true or false')
-        directions.append(-1 if inverted else 1)
-    style = data.get('orbit_style', 'constrained')
-    if style not in ORBIT_STYLES.values():
-        raise ValueError('orbit_style must be constrained or free')
-    zoom_target = data.get('zoom_target', 'cursor')
-    if zoom_target not in ZOOM_TARGETS.values():
-        raise ValueError('zoom_target must be cursor or center')
-    return gains, directions, style, zoom_target
+def configure_curves(pan, zoom):
+    curves = [SpeedCurve(CURVE_IDS[data['style']], data['midpoint'], data['growth'], data['limit'])
+              for data in (pan, zoom)]
+    if not _native.cad_set_viewport_curves(*(ctypes.byref(curve) for curve in curves)):
+        raise RuntimeError('Fusion’s navigation bridge could not apply the response curves.')
 
 
-def read_profile():
-    data = read_settings()
+def read_profile(data):
     profile = Profile(
         float(data['pan_pixels']),
         float(data['orbit_pixels']),
@@ -133,6 +130,9 @@ def report_diagnostics():
     values['scene_update_peak_microseconds'] = _scene_update_peak_us
     values['cursor_zoom_updates'] = _cursor_zoom_updates
     values['cursor_zoom_peak_drift_pixels'] = _cursor_zoom_peak_drift
+    values['orbit_pick_hits'] = _orbit_pick_hits
+    values['orbit_pick_peak_microseconds'] = _orbit_pick_peak_us
+    values['orbit_pivot_peak_drift_pixels'] = _orbit_pivot_peak_drift
     try:
         path = HERE / 'navigation-diagnostics.json'
         temporary = path.with_suffix('.tmp')
@@ -144,6 +144,49 @@ def report_diagnostics():
 
 def xyz(point):
     return Vec(point.x, point.y, point.z)
+
+
+def resolve_pivot(app, center, eye, target, up, width, height, ortho):
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    root = design.rootComponent if design is not None else None
+    if center == 'automatic':
+        return visible_orbit_pivot(root, eye, target, up, width, height, ortho) if root is not None else None
+    if center == 'selection':
+        selections = app.userInterface.activeSelections
+        for index in range(selections.count - 1, -1, -1):
+            selection = selections.item(index)
+            if selection.entity.objectType in (
+                    adsk.fusion.BRepFace.classType(), adsk.fusion.BRepEdge.classType(),
+                    adsk.fusion.BRepVertex.classType()):
+                if selection.point is not None:
+                    point = xyz(selection.point)
+                    if all(map(math.isfinite, point)):
+                        return point
+    bounds = root.boundingBox if root is not None else None
+    if bounds is not None:
+        minimum, maximum = xyz(bounds.minPoint), xyz(bounds.maxPoint)
+        if minimum != maximum and all(map(math.isfinite, (*minimum, *maximum))):
+            return (minimum + maximum) * .5
+    return None
+
+
+def current_orbit_pivot(app, center, eye, target, up, width, height, ortho):
+    global _orbit_gesture, _orbit_pivot, _orbit_pick_hits, _orbit_pick_peak_us
+    if center == 'view':
+        return None
+    gesture = _native.cad_viewport_gesture_id()
+    if gesture != _orbit_gesture:
+        _orbit_gesture = gesture
+        started = perf_counter_ns() if _diagnostics else None
+        try:
+            _orbit_pivot = resolve_pivot(app, center, eye, target, up, width, height, ortho)
+        except RuntimeError:
+            # A feature preview can temporarily hide geometry from the API.
+            _orbit_pivot = None
+        if started is not None:
+            _orbit_pick_hits += _orbit_pivot is not None
+            _orbit_pick_peak_us = max(_orbit_pick_peak_us, (perf_counter_ns() - started) // 1000)
+    return _orbit_pivot
 
 
 def cursor_in_view(viewport, target, canvas, x, y):
@@ -170,7 +213,7 @@ def cursor_in_view(viewport, target, canvas, x, y):
 @CameraUpdate
 def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
-    global _scene_update_peak_us
+    global _scene_update_peak_us, _orbit_gesture, _orbit_pivot_peak_drift
     app = adsk.core.Application.get()
     try:
         viewport = app.activeViewport
@@ -190,7 +233,8 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
         if not (0 < width < 1e12 and 0 < height < 1e12):
             return False
         old_extents = (width, height)
-        (pan_gain, orbit_gain, zoom_gain), (pan_x, pan_y, orbit_x, orbit_y), style, zoom_target = _camera_options
+        (pan_gain, orbit_gain, zoom_gain), directions, style, orbit_center, zoom_target = _camera_options
+        pan_x, pan_y, orbit_x, orbit_y, zoom_sign = directions
         if drag == 2:
             log_zoom = 0
         anchor = cursor_offset = None
@@ -204,15 +248,21 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
                         cursor_offset = None
         pan = (0, 0)
         if drag == 1:
+            _orbit_gesture = None
             pan = (dx * pan_gain * pan_x, dy * pan_gain * pan_y)
             # Bound catch-up motion after a slow render, even at high sensitivity.
             pan_length = math.hypot(*pan)
             if pan_length > .075:
                 pan = (pan[0] * .075 / pan_length, pan[1] * .075 / pan_length)
         orbit = (dx * orbit_gain * orbit_x, dy * orbit_gain * orbit_y) if drag == 2 else (0, 0)
+        orbit_up = (_model_up if style == 'constrained' else ORBIT_AXES.get(style)) if drag == 2 else None
+        orbit_pivot = (current_orbit_pivot(app, orbit_center, eye, target, up, width, height, ortho)
+                       if drag == 2 else None)
+        pivot_point = adsk.core.Point3D.create(*orbit_pivot) if _diagnostics and orbit_pivot is not None else None
+        pivot_screen = viewport.modelToViewSpace(pivot_point) if pivot_point is not None else None
         eye, target, up, width, height = transform(
-            eye, target, up, width, height, (0, 0), pan, orbit, log_zoom * zoom_gain, ortho,
-            orbit_up=_model_up if style == 'constrained' else None, cursor_offset=cursor_offset)
+            eye, target, up, width, height, (0, 0), pan, orbit, log_zoom * zoom_gain * zoom_sign, ortho,
+            orbit_up=orbit_up, orbit_pivot=orbit_pivot, cursor_offset=cursor_offset)
         camera.isSmoothTransition = False
         if eye != old_eye:
             camera.eye = adsk.core.Point3D.create(*eye)
@@ -241,6 +291,11 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
                     _cursor_zoom_updates += 1
                     drift = math.hypot(projected.x - anchor.x, projected.y - anchor.y)
                     _cursor_zoom_peak_drift = max(_cursor_zoom_peak_drift, drift)
+            if pivot_screen is not None:
+                projected = viewport.modelToViewSpace(pivot_point)
+                if projected is not None:
+                    _orbit_pivot_peak_drift = max(_orbit_pivot_peak_drift,
+                        math.hypot(projected.x - pivot_screen.x, projected.y - pivot_screen.y))
         return True
     except Exception:
         app.log('Trackpad CAD camera update failed.\n' + traceback.format_exc())
@@ -256,23 +311,33 @@ def bind(event, handler):
 def attach_view(app):
     global _camera_options, _diagnostics, _model_up, _attach_us
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
-    global _scene_update_peak_us
+    global _scene_update_peak_us, _orbit_gesture, _orbit_pick_hits, _orbit_pick_peak_us, _orbit_pivot_peak_drift
     started = perf_counter_ns()
     workspace = app.userInterface.activeWorkspace
     viewport = app.activeViewport
     if (not workspace or workspace.id != DESIGN_WORKSPACE_ID or not viewport or
             viewport.width < 200 or viewport.height < 200):
         raise RuntimeError('Open a Design viewport before enabling Trackpad CAD.')
-    profile, backend, _camera_options, _diagnostics = read_profile()
+    data = read_settings()
+    profile, backend, _camera_options, _diagnostics = read_profile(data)
+    curves = [response_options(data, gesture) for gesture in ('pan', 'zoom')]
     orientation = app.preferences.generalPreferences.defaultModelingOrientation
     _model_up = Y_UP if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation else Z_UP
     _readback_changes = _viewport_refreshes = _cursor_zoom_updates = 0
     _scene_update_peak_us = 0
     _cursor_zoom_peak_drift = 0.0
+    _orbit_gesture = None
+    _orbit_pick_hits = _orbit_pick_peak_us = 0
+    _orbit_pivot_peak_drift = 0.0
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
     if result:
         raise RuntimeError(f'Could not attach to the Fusion viewport. Windows error {result}.')
+    try:
+        configure_curves(*curves)
+    except RuntimeError:
+        _native.cad_detach()
+        raise
     app.log(f'Trackpad CAD enabled ({backend}) in the central Fusion viewport. Ctrl+Alt+F12 disables it.')
     _attach_us = (perf_counter_ns() - started) // 1000
     report_diagnostics()
@@ -303,27 +368,129 @@ class ToggleCreated(adsk.core.CommandCreatedEventHandler):
         args.command.execute.add(_execute)
 
 
-class SettingsExecuted(adsk.core.CommandEventHandler):
-    def __init__(self, initial_values):
+class SettingsDialog:
+    choices = (
+        ('orbit_style', 'Orbit behavior', ORBIT_STYLES, 'style'),
+        ('orbit_center', 'Orbit center', ORBIT_CENTERS, 'center'),
+        ('zoom_target', 'Zoom target', ZOOM_TARGETS, 'zoom_target'),
+    )
+
+    def __init__(self, command, data):
+        inputs = command.commandInputs
+        self.controls = {}
+        self.initial_values = {}
+        options = camera_options(data)
+        nav = inputs.addTabCommandInput('navigation_tab', 'Navigation').children
+        for (key, label, default), gain in zip(SENSITIVITY_FIELDS, options.gains):
+            percent = gain / default * 100
+            field = nav.addFloatSpinnerCommandInput(key, label, '', min(percent, 25), max(percent, 400), 5, percent)
+            field.tooltip = '100% is the default.'
+            self.controls[key] = field
+            self.initial_values[key] = field.value, gain
+        for key, label, choices, property_name in self.choices:
+            self.add_choice(nav, key, label, choices, getattr(options, property_name))
+        self.controls['orbit_center'].tooltip = (
+            'Automatic holds nearby visible geometry in place. If the view center is empty, it checks around it.')
+        for (key, label), sign in zip(DIRECTION_FIELDS, options.directions):
+            self.controls[key] = nav.addBoolValueInput(key, label, True, '', sign < 0)
+        nav.addBoolValueInput('reset_navigation', 'Reset defaults', False)
+        for gesture in ('pan', 'zoom'):
+            response = response_options(data, gesture)
+            tab = inputs.addTabCommandInput(f'{gesture}_tab', f'{gesture.title()} response').children
+            self.add_choice(tab, f'{gesture}_curve', 'Speed curve', CURVE_CHOICES, response['style'])
+            midpoint_units = 'cm/s' if gesture == 'pan' else 'log spacing/s'
+            scale = 10 if gesture == 'pan' else 1
+            for key, label, factor in (
+                ('midpoint', f'Midpoint speed ({midpoint_units})', scale),
+                ('growth', 'Growth rate', 1),
+                ('limit', 'Sensitivity limit (Motivity)', 1),
+            ):
+                minimum, maximum = CURVE_RANGES[key]
+                field = tab.addFloatSpinnerCommandInput(f'{gesture}_{key}', label, '',
+                    minimum * factor, maximum * factor, .05, response[key] * factor)
+                self.controls[f'{gesture}_{key}'] = field
+            self.controls[f'{gesture}_curve'].tooltip = (
+                'Motivity gives 1x sensitivity at the midpoint. A limit of 2 gives 0.5x to 2x.')
+            self.enable_curve_fields(gesture)
+
+    def add_choice(self, inputs, key, label, values, current):
+        field = inputs.addDropDownCommandInput(key, label, adsk.core.DropDownStyles.TextListDropDownStyle)
+        for title, value in values.items():
+            field.listItems.add(title, value == current)
+        self.controls[key] = field
+
+    def select(self, key, choices, value):
+        self.controls[key].listItems.item(list(choices.values()).index(value)).isSelected = True
+
+    def enable_curve_fields(self, gesture):
+        enabled = self.controls[f'{gesture}_curve'].selectedItem.name != 'Linear'
+        for key in CURVE_RANGES:
+            self.controls[f'{gesture}_{key}'].isEnabled = enabled
+
+    def reset(self):
+        for key, _, _ in SENSITIVITY_FIELDS:
+            self.controls[key].value = 100
+        defaults = camera_options({})
+        for key, _, choices, property_name in self.choices:
+            self.select(key, choices, getattr(defaults, property_name))
+        for key, _ in DIRECTION_FIELDS:
+            self.controls[key].value = False
+        for gesture, default in CURVE_DEFAULTS.items():
+            self.select(f'{gesture}_curve', CURVE_CHOICES, default['style'])
+            for key in CURVE_RANGES:
+                factor = 10 if key == 'midpoint' and gesture == 'pan' else 1
+                self.controls[f'{gesture}_{key}'].value = default[key] * factor
+            self.enable_curve_fields(gesture)
+
+    def save_to(self, data):
+        for key, _, default in SENSITIVITY_FIELDS:
+            percent = self.controls[key].value
+            old_percent, gain = self.initial_values[key]
+            data[key] = gain if percent == old_percent else default * percent / 100
+        for key, _, choices, _ in self.choices:
+            data[key] = choices[self.controls[key].selectedItem.name]
+        for key, _ in DIRECTION_FIELDS:
+            data[key] = bool(self.controls[key].value)
+        for gesture in CURVE_DEFAULTS:
+            curve = {'style': CURVE_CHOICES[self.controls[f'{gesture}_curve'].selectedItem.name]}
+            for key in CURVE_RANGES:
+                divisor = 10 if key == 'midpoint' and gesture == 'pan' else 1
+                curve[key] = self.controls[f'{gesture}_{key}'].value / divisor
+            data[f'{gesture}_response'] = curve
+
+
+class SettingsChanged(adsk.core.InputChangedEventHandler):
+    def __init__(self, dialog):
         super().__init__()
-        self.initial_values = initial_values
+        self.dialog = dialog
 
     def notify(self, args):
-        global _camera_options
+        key = args.input.id
+        if key == 'reset_navigation':
+            self.dialog.reset()
+        elif key in ('pan_curve', 'zoom_curve'):
+            self.dialog.enable_curve_fields(key.split('_')[0])
+
+
+class SettingsExecuted(adsk.core.CommandEventHandler):
+    def __init__(self, dialog):
+        super().__init__()
+        self.dialog = dialog
+
+    def notify(self, args):
+        global _camera_options, _orbit_gesture
         try:
-            inputs = args.command.commandInputs
             data = read_settings()
-            data['orbit_style'] = ORBIT_STYLES[inputs.itemById('orbit_style').selectedItem.name]
-            data['zoom_target'] = ZOOM_TARGETS[inputs.itemById('zoom_target').selectedItem.name]
-            for key, _, default in SENSITIVITY_FIELDS:
-                percent = inputs.itemById(key).value
-                if percent != self.initial_values[key]:
-                    data[key] = math.copysign(min(20, default * percent / 100), float(data[key]))
+            self.dialog.save_to(data)
             new_options = camera_options(data)
+            curves = [response_options(data, gesture) for gesture in ('pan', 'zoom')]
             temporary = PROFILE_FILE.with_suffix('.tmp')
             temporary.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
             temporary.replace(PROFILE_FILE)
             _camera_options = new_options
+            _orbit_gesture = None
+            if _native.cad_active():
+                configure_curves(*curves)
         except Exception as error:
             adsk.core.Application.get().userInterface.messageBox(str(error), 'Trackpad CAD Settings')
 
@@ -331,26 +498,13 @@ class SettingsExecuted(adsk.core.CommandEventHandler):
 class SettingsCreated(adsk.core.CommandCreatedEventHandler):
     def notify(self, args):
         try:
-            data = read_settings()
-            gains, _, style, zoom_target = camera_options(data)
-            inputs = args.command.commandInputs
-            for key, label, choices, current in (
-                ('orbit_style', 'Orbit style', ORBIT_STYLES, style),
-                ('zoom_target', 'Zoom target', ZOOM_TARGETS, zoom_target),
-            ):
-                dropdown = inputs.addDropDownCommandInput(
-                    key, label, adsk.core.DropDownStyles.TextListDropDownStyle)
-                for title, value in choices.items():
-                    dropdown.listItems.add(title, value == current)
-            initial_values = {}
-            for (key, label, default), gain in zip(SENSITIVITY_FIELDS, gains):
-                percent = (abs(gain) / default) * 100
-                input_field = inputs.addFloatSpinnerCommandInput(
-                    key, label, '', min(percent, 1), max(percent, 20 / default * 100), 5, percent)
-                input_field.tooltip = '100% is the default. Lower values slow down this gesture.'
-                initial_values[key] = input_field.value
-            self.execute = SettingsExecuted(initial_values)
-            args.command.execute.add(self.execute)
+            command = args.command
+            command.setDialogInitialSize(425, 530)
+            dialog = SettingsDialog(command, read_settings())
+            self.execute = SettingsExecuted(dialog)
+            self.changed = SettingsChanged(dialog)
+            command.execute.add(self.execute)
+            command.inputChanged.add(self.changed)
         except Exception as error:
             adsk.core.Application.get().userInterface.messageBox(str(error), 'Trackpad CAD Settings')
 
@@ -381,6 +535,8 @@ class WorkspaceActivated(adsk.core.WorkspaceEventHandler):
 
 class CommandBoundary(adsk.core.ApplicationCommandEventHandler):
     def notify(self, args):
+        global _orbit_gesture
+        _orbit_gesture = None
         if _native is not None:
             _native.cad_command_boundary()
 
@@ -428,6 +584,10 @@ def run(context):
         _native.cad_command_boundary.restype = None
         _native.cad_counters.argtypes = [ctypes.POINTER(Counters)]
         _native.cad_counters.restype = None
+        _native.cad_viewport_gesture_id.argtypes = []
+        _native.cad_viewport_gesture_id.restype = ctypes.c_uint64
+        _native.cad_set_viewport_curves.argtypes = [ctypes.POINTER(SpeedCurve), ctypes.POINTER(SpeedCurve)]
+        _native.cad_set_viewport_curves.restype = wintypes.BOOL
         workspace = ui.workspaces.itemById(DESIGN_WORKSPACE_ID)
         panel = workspace.toolbarPanels.itemById('SolidScriptsAddinsPanel') if workspace else None
         if panel is None:
@@ -436,7 +596,7 @@ def run(context):
         add_control(ui, panel, COMMAND_ID, 'Toggle Trackpad CAD',
                     'Enable navigation in the central Design viewport.', ToggleCreated(), promote=True)
         add_control(ui, panel, SETTINGS_ID, 'Trackpad CAD Settings',
-                    'Set the orbit style, zoom target, and gesture sensitivity.', SettingsCreated())
+                    'Set directions, orbit and zoom behavior, and speed response.', SettingsCreated())
         resume_event = app.registerCustomEvent(RESUME_EVENT_ID)
         if resume_event is None:
             raise RuntimeError('Fusion could not register the navigation resume event.')

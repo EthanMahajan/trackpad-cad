@@ -342,7 +342,11 @@ public:
     std::uint64_t gesture_id() const { return counters_.claimed_gestures; }
 
     void set_speed_curves(cad::SpeedCurve pan, cad::SpeedCurve zoom) {
-        command_boundary();
+        if (camera_) {
+            command_boundary();
+        } else {
+            cancel_motion();
+        }
         engine_.set_speed_curves(pan, zoom);
     }
 

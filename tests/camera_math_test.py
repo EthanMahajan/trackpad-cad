@@ -4,7 +4,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations/fusion/TrackpadCAD'))
-from camera_math import Vec, Y_UP, Z_UP, transform, zoom_anchor_on_target_plane
+from camera_math import Vec, Y_UP, Z_UP, orbit_pick_rays, ray_box_entry, transform, zoom_anchor_on_target_plane
+from navigation_settings import camera_options, response_options
 
 
 class CameraMathTest(unittest.TestCase):
@@ -20,6 +21,49 @@ class CameraMathTest(unittest.TestCase):
     def screen_position(self, point, eye, target, up):
         right = up.cross((eye - target).unit()).unit()
         return (point - target).dot(right), -(point - target).dot(up)
+
+    def test_custom_pivot_stays_fixed_in_camera_space(self):
+        pivot = Vec(2, -1, 3)
+        for axis in (None, Y_UP, Z_UP):
+            for ortho in (True, False):
+                with self.subTest(axis=axis, ortho=ortho):
+                    eye, target, up, _, _ = transform(
+                        self.eye, self.target, self.up, 10, 5, (0, 0), (0, 0), (.25, .15), 0, ortho,
+                        orbit_up=axis, orbit_pivot=pivot)
+                    before = self.screen_position(pivot, self.eye, self.target, self.up)
+                    after = self.screen_position(pivot, eye, target, up)
+                    for expected, actual in zip(before, after):
+                        self.assertAlmostEqual(actual, expected)
+                    self.assertAlmostEqual(hypot(*(eye - pivot)), hypot(*(self.eye - pivot)))
+
+    def test_fusion_profile_defaults_and_signed_legacy_gains(self):
+        default = camera_options({})
+        self.assertEqual((default.style, default.center, default.zoom_target), ('constrained', 'automatic', 'cursor'))
+        self.assertEqual(response_options({}, 'pan')['style'], 'linear')
+        migrated = camera_options({'camera_pan_gain': -2.625, 'camera_zoom_gain': -1.15, 'invert_pan_x': True})
+        self.assertEqual(migrated.gains, (2.625, 3.4, 1.15))
+        self.assertEqual(migrated.directions, (1, -1, 1, 1, -1))
+
+    def test_independent_response_profiles(self):
+        data = {'pan_response': {'style': 'motivity', 'midpoint': .8, 'growth': 1.25, 'limit': 2},
+                'zoom_response': {'style': 'smoothstep'}}
+        self.assertEqual(response_options(data, 'pan'), data['pan_response'])
+        self.assertEqual(response_options(data, 'zoom'), {'style': 'smoothstep', 'midpoint': 1, 'growth': 1, 'limit': 1.5})
+        for curve in ({'style': 'unknown'}, {'midpoint': 0}, {'growth': float('nan')}, {'limit': 6}):
+            with self.subTest(curve=curve), self.assertRaises(ValueError):
+                response_options({'pan_response': curve}, 'pan')
+
+    def test_orbit_pick_rays_and_assembly_bounds(self):
+        for ortho in (True, False):
+            rays = list(orbit_pick_rays(self.eye, self.target, self.up, 10, 5, ortho))
+            self.assertEqual(rays[0], (self.eye, Vec(0, 0, -1)))
+            origin, direction = rays[1]
+            cross_target_plane = origin + direction * (-origin.z / direction.z)
+            self.check_vector(cross_target_plane, Vec(.8, 0, 0))
+        direction = Vec(0, 0, -1)
+        self.assertEqual(ray_box_entry(self.eye, direction, Vec(-1, -1, 2), Vec(1, 1, 4)), 6)
+        self.assertIsNone(ray_box_entry(self.eye, direction, Vec(2, -1, 2), Vec(4, 1, 4)))
+        self.assertIsNone(ray_box_entry(self.eye, direction, Vec(-1, -1, 12), Vec(1, 1, 14)))
 
     def test_diagonal_pan_in_camera_space(self):
         eye, target, up, width, height = transform(

@@ -155,3 +155,11 @@ The Navigation tab exposes independent pan X/Y and orbit X/Y inversions, pinch d
 
 The CTest suites passed, including midpoint, reciprocal limits and slow/fast pan and pinch assertions. A scratch-part probe checked legacy migration, inversion and less than 0.01 pixel off-center anchor drift at 175% Windows scaling. In SOLIDWORKS 2026 SP5.2, the low-midpoint Motivity replay produced 1.96× the Linear pan distance and a 1.646× pinch scale multiplier compared with 1.285× for Linear. These are test profile results from synthetic contact input. The temporary profile was removed afterward. The existing Fusion replay produced identical motion totals with the shared engine change.
 The final dialog layout passed a control-size check at the active DPI. The dialog probe selected and saved Motivity independently on both response tabs.
+
+### Fusion response settings and automatic orbit center
+
+Fusion’s Navigation tab exposes independent pan and orbit axis inversions, pinch inversion, orbit style and center, and cursor or view center zoom. The Pan and Zoom response tabs use the same five curves and parameters as SOLIDWORKS, including Motivity. Existing profiles retain their gains and explicit orbit and zoom settings. Earlier signed gains migrate to positive gains and the corresponding direction toggles.
+
+Automatic orbit uses the nearest visible CAD face under the center ray, with nearby rays if the center is empty. Occurrence bounds and transforms support picks within assemblies. The camera rotates about one surface point for the duration of the orbit, preserving its projected position. When no surface is found, the camera target is used. [Fusion ray intersection API](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_Component_findBRepUsingRay.htm)
+
+On a live Fusion scratch design containing a box, a synthetic gesture picked one surface pivot and delivered 12 orbit updates with zero measured projection drift, zero camera failures and zero stale batches. The surface pick took 339 µs on that model. The physical touchpad feel and pick performance on the full assembly remain unverified.

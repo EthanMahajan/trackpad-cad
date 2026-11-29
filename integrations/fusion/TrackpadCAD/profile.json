@@ -12,10 +12,14 @@
   "camera_orbit_radians": 3.4,
   "camera_zoom_gain": 1.15,
   "orbit_style": "constrained",
+  "orbit_center": "automatic",
   "zoom_target": "cursor",
   "invert_pan_x": false,
   "invert_pan_y": false,
   "invert_orbit_x": false,
   "invert_orbit_y": false,
+  "invert_zoom": false,
+  "pan_response": {"style": "linear", "midpoint": 0.75, "growth": 1.0, "limit": 1.5},
+  "zoom_response": {"style": "linear", "midpoint": 1.0, "growth": 1.0, "limit": 1.5},
   "diagnostics": false
 }

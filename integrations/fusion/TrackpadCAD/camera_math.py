@@ -69,14 +69,43 @@ def zoom_anchor_on_target_plane(point, eye, target, ortho):
     return offset - ray * (offset.dot(back) / depth)
 
 
+def orbit_pick_rays(eye, target, up, width, height, ortho):
+    """Aim at the view center, then test four nearby points if it is empty."""
+    forward = (target - eye).unit()
+    right = forward.cross(up).unit()
+    vertical = right.cross(forward)
+    yield eye, forward
+    for offset in (right * (width * .08), right * (-width * .08),
+                   vertical * (height * .08), vertical * (-height * .08)):
+        yield ((eye + offset, forward) if ortho else (eye, (target + offset - eye).unit()))
+
+
+def ray_box_entry(origin, direction, minimum, maximum):
+    """Distance along a ray to the first possible surface in an axis-aligned box."""
+    entry, exit_at = 0, float('inf')
+    for start, step, lo, hi in zip(origin, direction, minimum, maximum):
+        if abs(step) < 1e-12:
+            if start < lo or start > hi:
+                return None
+            continue
+        a, b = (lo - start) / step, (hi - start) / step
+        entry, exit_at = max(entry, min(a, b)), min(exit_at, max(a, b))
+        if entry > exit_at:
+            return None
+    return entry
+
+
 def transform(eye, target, up, width, height, anchor, translation, orbit, log_zoom, ortho,
-              *, orbit_up=None, cursor_offset=None):
+              *, orbit_up=None, orbit_pivot=None, cursor_offset=None):
     """Pan and orbit, then zoom about the target-plane point under the cursor."""
     offset = eye - target
     back = offset.unit()
     right = up.cross(back).unit()
     up = back.cross(right)
     if orbit[0] or orbit[1]:
+        if orbit_pivot is not None:
+            difference = target - orbit_pivot
+            pivot_right, pivot_up, pivot_back = difference.dot(right), difference.dot(up), difference.dot(back)
         if orbit_up is None:
             angle = hypot(*orbit)
             axis = (right * -orbit[1] + up * -orbit[0]) * (1 / angle)
@@ -87,6 +116,8 @@ def transform(eye, target, up, width, height, anchor, translation, orbit, log_zo
             back, right = constrained_orbit(back, right, orbit_up, *orbit)
             offset = back * hypot(*offset)
         up = back.cross(right)
+        if orbit_pivot is not None:
+            target = orbit_pivot + right * pivot_right + up * pivot_up + back * pivot_back
 
     # Trackpad Y and viewport Y increase downwards, while camera up points up.
     if translation[0] or translation[1]:
