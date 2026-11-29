@@ -44,8 +44,8 @@ if(WIN32)
     install(DIRECTORY integrations/fusion/TrackpadCAD/ DESTINATION TrackpadCAD
             FILES_MATCHING PATTERN "*.py" PATTERN "*.manifest" PATTERN "*.json"
             PATTERN "__pycache__" EXCLUDE)
-    install(FILES README.md DESTINATION .)
-    install(FILES docs/development-log.md DESTINATION docs)
+    install(FILES README.md LICENSE DESTINATION .)
+    install(FILES docs/fusion.md docs/solidworks.md docs/development-log.md DESTINATION docs)
 
     option(TRACKPADCAD_BUILD_SOLIDWORKS "Build the experimental SOLIDWORKS COM add-in" OFF)
     if(TRACKPADCAD_BUILD_SOLIDWORKS)
