@@ -278,6 +278,10 @@ void RawTouchpad::receive(HRAWINPUT input, void* context, Receiver receiver) {
 
 void RawTouchpad::reset_stats() {
     stats_ = {};
+    discard_partial_frames();
+}
+
+void RawTouchpad::discard_partial_frames() {
     for (auto& [handle, device] : devices_) {
         device.assembler.reset();
     }

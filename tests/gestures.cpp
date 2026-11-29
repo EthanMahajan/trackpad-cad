@@ -1,5 +1,6 @@
 #include "camera_motion.hpp"
 #include "gesture_engine.hpp"
+#include "input_sequence.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,35 @@ cad::GestureSettings settings() {
 }  // namespace
 
 int main() {
+    cad::InputSequence sequence;
+    sequence.raw_owned = true;
+    sequence.raw_contacts = 2;
+    cad::GestureEngine after_stall(settings());
+    after_stall.update(frame(0, .2, .3));
+    check(sequence.rebase_raw(), "A stale raw backlog discards the active baseline");
+    after_stall.cancel();
+    check(sequence.can_claim_raw(2, true, true) && !sequence.can_claim_raw(2, true, false),
+          "A held SOLIDWORKS gesture can reacquire only while the pointer stream is owned");
+    check(quiet(after_stall.update(frame(65'000, .7, .3))) &&
+          near(after_stall.update(frame(72'000, .71, .3)).translation.x, .01),
+          "The first fresh frame rebases and the next moves without replaying backlog");
+    sequence.cancel();
+    check(!sequence.rebase_raw() && !sequence.can_claim_raw(2, true, true),
+          "Stale reports cannot undo an explicit focus or mouse cancellation");
+    constexpr auto wrap = std::uint64_t{1} << 32;
+    const auto pointer_sample = [&](std::uint32_t tick) {
+        return cad::pointer_sample_from_ticks(tick, wrap + 40, wrap - 20, 100'000, 160'000);
+    };
+    check(pointer_sample(3) - pointer_sample(0xfffffffe) == 5000,
+          "Batched pointer messages preserve sample spacing across rollover");
+    check(160'000 - pointer_sample(0xfffffff0) > cad::stale_input_us &&
+          160'000 - pointer_sample(4) < cad::stale_input_us,
+          "Dispatching old and new pointer samples together preserves their ages");
+    cad::BatchLatency latency;
+    for (unsigned i = 1; i <= 100; ++i) latency.record(i);
+    check(latency.peak() == 100 && latency.p95() == 95, "Batch-to-redraw percentile includes the oldest delta");
+    for (unsigned i = 0; i < 128; ++i) latency.record(5);
+    check(latency.peak() == 100 && latency.p95() == 5, "Percentile rolls while peak survives");
     for (const auto style : {cad::Curve::natural, cad::Curve::capped_power, cad::Curve::smoothstep, cad::Curve::motivity}) {
         const cad::SpeedCurve curve{style, 0.75, 1.1, 2.0};
         check(near(cad::speed_multiplier(curve, 0), 0.5), "Nonlinear slow-speed limit");

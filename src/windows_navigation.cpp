@@ -1,4 +1,6 @@
 #include "camera_motion.hpp"
+#include "camera_wakeup.hpp"
+#include "input_sequence.hpp"
 #include "navigation_backend.hpp"
 #include "raw_touchpad.hpp"
 
@@ -68,7 +70,7 @@ struct Profile {
     int diagnostics;
 };
 
-bool viewport_suspended{};
+bool navigation_suspended{};
 
 struct Counters {
     std::uint64_t pointer_messages{};
@@ -247,6 +249,12 @@ public:
             return ERROR_NOT_SUPPORTED;
         }
         subclassed_ = true;
+        if (camera_) {
+            wake_message_ = RegisterWindowMessageW(L"TrackpadCAD.CameraDeadline.1");
+            if (wake_message_) {
+                camera_wakeup_.open(window_, wake_message_, reinterpret_cast<WPARAM>(this));
+            }
+        }
         constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         hotkey_ = RegisterHotKey(window_, emergency_id, mods, exact_view_ ? VK_F8 : VK_F12);
         if (!hotkey_ && !exact_view_) {
@@ -273,6 +281,7 @@ public:
     }
 
     void detach() {
+        camera_wakeup_.close();
         stop_sample();
         cancel_motion();
         detach_raw();
@@ -315,7 +324,7 @@ public:
         }
     }
 
-    HWND window() const { return subclassed_ ? window_ : nullptr; }
+    bool active() const { return subclassed_ && (exact_view_ || IsWindow(canvas_)); }
 
     void command_boundary() {
         if (!subclassed_ || !camera_) {
@@ -323,7 +332,7 @@ public:
         }
         ++counters_.command_boundaries;
         cancel_motion();
-        raw_contacts_ = 0;
+        sequence_.raw_contacts = 0;
         // Keep consuming the old pointer sequence, but let the next DOWN
         // reacquire even if Fusion discarded the old sequence's UP messages.
         restart_pointer_on_down_ = true;
@@ -340,6 +349,8 @@ public:
     }
 
     std::uint64_t gesture_id() const { return counters_.claimed_gestures; }
+
+    const cad::BatchLatency& latency(bool first_orbit) const { return first_orbit ? orbit_latency_ : latency_; }
 
     void set_speed_curves(cad::SpeedCurve pan, cad::SpeedCurve zoom) {
         if (camera_) {
@@ -431,8 +442,10 @@ private:
                 // Resume from fresh contacts instead of replaying that movement.
                 ++self->counters_.stale_input_frames;
                 if (!self->discarding_stale_input_) {
-                    self->cancel_motion();
-                    self->raw_contacts_ = 0;
+                    self->raw_.discard_partial_frames();
+                    if (!self->pointer_drives_motion_ && !self->sample_device_ && self->sequence_.rebase_raw()) {
+                        self->reset_motion();
+                    }
                     self->discarding_stale_input_ = true;
                 }
             } else {
@@ -468,21 +481,22 @@ private:
         for (std::size_t i = 0; i < frame.count; ++i) {
             down += frame.contacts[i].down;
         }
-        if (exact_view_ && down && !raw_contacts_ && !raw_owned_ && !owned_) {
+        if (exact_view_ && down && !sequence_.raw_contacts && !sequence_.raw_owned && !owned_) {
             // First contact cancels coasting before Windows recognizes a gesture.
             cancel_motion();
         }
-        if (!raw_owned_ && down == 2 && (exact_view_ ? owned_ && !cancelled_ : raw_contacts_ != 2)) {
+        if (sequence_.can_claim_raw(down, exact_view_, owned_)) {
             POINT cursor{};
-            raw_owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
-            if (raw_owned_) {
+            sequence_.raw_owned = GetCursorPos(&cursor) && in_view(cursor, true);
+            if (sequence_.raw_owned) {
+                first_orbit_pending_ = true;
                 ++counters_.raw_gestures;
                 anchor_ = cursor;
                 backend_.anchor(cursor, area_);
             }
         }
-        raw_contacts_ = down;
-        if (!raw_owned_) {
+        sequence_.raw_contacts = down;
+        if (!sequence_.raw_owned) {
             if (down) {
                 engine_.cancel();
             }
@@ -502,9 +516,9 @@ private:
         if (down != 2) {
             backend_.finish();
         }
-        output(engine_.update(frame));
+        output(engine_.update(frame), frame.microseconds);
         if (down == 0) {
-            raw_owned_ = false;
+            sequence_.raw_owned = false;
         }
         ensure_timer();
     }
@@ -640,13 +654,14 @@ private:
         if (message == WM_POINTERDOWN && held_count_ == 0) {
             POINT cursor{};
             owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
-            cancelled_ = false;
+            sequence_.cancelled = false;
             if (owned_) {
                 const bool recent_raw = !exact_view_ || (last_raw_frame_ && now() - last_raw_frame_ < 100'000);
                 pointer_drives_motion_ = !counters_.raw_available || !recent_raw || sample_device_;
                 if (pointer_drives_motion_) {
                     cancel_motion();
-                    cancelled_ = false;
+                    sequence_.cancelled = false;
+                    first_orbit_pending_ = true;
                     anchor_ = cursor;
                     backend_.anchor(cursor, area_);
                 }
@@ -660,7 +675,7 @@ private:
             held_[held_count_++] = id;
         }
         const bool consume = owned_;
-        if (consume && pointer_drives_motion_ && !cancelled_) {
+        if (consume && pointer_drives_motion_ && !sequence_.cancelled) {
             if (!gesture_still_active()) {
                 ++counters_.interrupted_streams;
                 cancel_motion();
@@ -678,7 +693,7 @@ private:
             }
             if (held_count_ == 0) {
                 owned_ = false;
-                if (pointer_drives_motion_ && !cancelled_) {
+                if (pointer_drives_motion_ && !sequence_.cancelled) {
                     backend_.finish();
                     cad::Frame release;
                     release.microseconds = now();
@@ -690,6 +705,18 @@ private:
         return consume;
     }
 
+    std::uint64_t pointer_time(const POINTER_INFO& info, std::uint64_t received) const {
+        if (info.PerformanceCount && qpc_frequency_.QuadPart > 0) {
+            LARGE_INTEGER current;
+            QueryPerformanceCounter(&current);
+            const auto ticks = current.QuadPart - static_cast<LONGLONG>(info.PerformanceCount);
+            const double age = std::max(0.0, static_cast<double>(ticks) * 1e6 / qpc_frequency_.QuadPart);
+            return received - static_cast<std::uint64_t>(std::min(age, static_cast<double>(received)));
+        }
+        const auto event = info.dwTime ? info.dwTime : static_cast<DWORD>(GetMessageTime());
+        return cad::pointer_sample_from_ticks(event, GetTickCount64(), tick_origin_, time_origin_, received);
+    }
+
     void feed(UINT32 id, const POINTER_INFO& info) {
         if (last_frame_ == info.frameId && last_device_ == info.sourceDevice) {
             return;
@@ -697,6 +724,24 @@ private:
         if (last_frame_ && last_device_ != info.sourceDevice) {
             cancel_motion();
             return;
+        }
+        const auto received = now();
+        const auto sampled = pointer_time(info, received);
+        last_frame_ = info.frameId;
+        last_device_ = info.sourceDevice;
+        if (received - sampled > cad::stale_input_us) {
+            ++counters_.stale_input_frames;
+            reset_motion();
+            recheck_pointer_ = true;
+            return;
+        }
+        if (recheck_pointer_) {
+            recheck_pointer_ = false;
+            POINT cursor{};
+            if (!GetCursorPos(&cursor) || !in_view(cursor, true)) {
+                cancel_motion();
+                return;
+            }
         }
         std::array<POINTER_TOUCH_INFO, 32> points{};
         UINT32 count = static_cast<UINT32>(points.size());
@@ -706,11 +751,9 @@ private:
             cancel_motion();
             return;
         }
-        last_frame_ = info.frameId;
-        last_device_ = info.sourceDevice;
         ++counters_.accepted_frames;
         cad::Frame frame;
-        frame.microseconds = now();
+        frame.microseconds = sampled;
         frame.shift = navigation_shift();
         frame.count = count;
         std::size_t down{};
@@ -726,7 +769,7 @@ private:
         if (down != 2) {
             backend_.finish();
         }
-        output(engine_.update(frame));
+        output(engine_.update(frame), sampled);
         ensure_timer();
     }
 
@@ -735,6 +778,7 @@ private:
             return;
         }
         last_shift_ = shift;
+        first_orbit_pending_ = true;
         // A posted delivery can outlive the contact frame that queued it.
         // Drop the old mode's motion before the camera sees the new mode.
         pending_motion_.clear();
@@ -742,7 +786,7 @@ private:
         engine_.cancel();
     }
 
-    void output(const cad::Navigation& motion) {
+    void output(const cad::Navigation& motion, std::uint64_t sampled = 0) {
         if (!camera_) {
             backend_.apply(motion);
             return;
@@ -750,7 +794,7 @@ private:
         if (motion.translation.x != 0 || motion.translation.y != 0 || motion.log_zoom != 0) {
             const auto time = now();
             drop_stale_camera_motion(time);
-            pending_motion_.add(motion, time);
+            pending_motion_.add(motion, sampled ? sampled : time);
             queue_camera();
         }
     }
@@ -768,7 +812,11 @@ private:
         }
         const auto time = now();
         if (time < next_delivery_) {
-            if (delivery_timer_) {
+            if (deadline_armed_ || delivery_timer_) {
+                return;
+            }
+            deadline_armed_ = camera_wakeup_.arm(next_delivery_ - time);
+            if (deadline_armed_) {
                 return;
             }
             const auto delay = static_cast<UINT>((next_delivery_ - time + 999) / 1000);
@@ -794,15 +842,17 @@ private:
         if (!camera_ || pending_motion_.empty()) {
             return;
         }
+        const auto started = pending_motion_.started();
         const auto motion = pending_motion_.take();
         delivery_active_ = true;
-        camera_command(motion.drag, motion.translation, motion.log_zoom);
+        camera_command(motion.drag, motion.translation, motion.log_zoom, started);
         delivery_active_ = false;
         queue_camera();
     }
 
-    void camera_command(cad::Drag drag, cad::Vector motion, double zoom) {
+    void camera_command(cad::Drag drag, cad::Vector motion, double zoom, std::uint64_t batch_started) {
         const auto start = now();
+        const bool first_orbit = drag == cad::Drag::orbit && std::exchange(first_orbit_pending_, false);
         const auto command_boundary = counters_.command_boundaries;
         const bool owned_tool = diagnostics_ && GetForegroundWindow() != window_;
         const bool applied = camera_(static_cast<int>(drag), motion.x, motion.y, zoom, canvas_, anchor_.x, anchor_.y);
@@ -816,6 +866,10 @@ private:
         counters_.camera_updates_over_17ms += elapsed >= 16'667;
         counters_.camera_updates_over_33ms += elapsed >= 33'333;
         if (applied) {
+            if (diagnostics_) {
+                latency_.record(finished - batch_started);
+                if (first_orbit) orbit_latency_.record(finished - batch_started);
+            }
             if (command_boundary == counters_.command_boundaries) {
                 if (awaiting_command_camera_) {
                     auto& peak = counters_.first_camera_after_command_peak_microseconds;
@@ -891,7 +945,6 @@ private:
             if (step < last) {
                 info.pointerFlags |= POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE;
             }
-            info.dwTime = static_cast<DWORD>(1 + step * 12);
             if (sample_ == Sample::pinch) {
                 info.ptHimetricLocation = {5'000 + (i == 0 ? -1 : 1) * (1'100 + 32 * step), 2'800};
             } else {
@@ -916,6 +969,14 @@ private:
     }
 
     void cancel_motion() {
+        sequence_.cancel();
+        reset_motion();
+    }
+
+    // A timing discontinuity discards deltas but preserves pointer ownership
+    // and any existing hard cancellation (focus, mouse, or command change).
+    void reset_motion() {
+        deadline_armed_ = false;
         if (ticking_) {
             KillTimer(window_, tick_id);
             ticking_ = false;
@@ -927,21 +988,27 @@ private:
         engine_.cancel();
         backend_.cancel();
         pending_motion_.clear();
-        cancelled_ = true;
-        raw_owned_ = false;
+        sequence_.raw_owned = false;
     }
 
     bool handle(UINT message, WPARAM wp) {
+        if (wake_message_ && message == wake_message_ && wp == reinterpret_cast<WPARAM>(this)) {
+            deadline_armed_ = false;
+            if (!post_pending_ && !delivery_active_ && !pending_motion_.empty()) {
+                // A cancelled arm can have a wake already in the UI queue.
+                if (now() < next_delivery_) {
+                    queue_camera();
+                } else {
+                    deliver_in_view();
+                }
+            }
+            return true;
+        }
         if (message == motion_message_ && wp == reinterpret_cast<WPARAM>(this)) {
             post_pending_ = false;
             counters_.camera_queue_peak_microseconds = std::max(
                 counters_.camera_queue_peak_microseconds, now() - posted_at_);
-            POINT cursor{};
-            if (GetCursorPos(&cursor) && in_view(cursor)) {
-                flush_camera();
-            } else {
-                cancel_motion();
-            }
+            deliver_in_view();
             return true;
         }
         switch (message) {
@@ -963,18 +1030,25 @@ private:
                 return true;
             }
             if (wp == tick_id) {
+                if (!ticking_) {
+                    return true;
+                }
                 POINT cursor{};
                 const auto time = now();
-                const bool contact_active = raw_owned_ || (pointer_drives_motion_ && held_count_ != 0);
-                if (!GetCursorPos(&cursor) || !in_view(cursor) || time - last_input_ > 2'000'000 ||
-                    (contact_active && time - last_input_ > 150'000)) {
+                const bool contact_active = sequence_.raw_owned || (pointer_drives_motion_ && held_count_ != 0);
+                if (!GetCursorPos(&cursor) || !in_view(cursor) ||
+                    (!contact_active && time - last_input_ > 2'000'000)) {
                     cancel_motion();
+                } else if (contact_active && time - last_input_ > 150'000) {
+                    reset_motion();
+                    sequence_.raw_contacts = 0;
+                    recheck_pointer_ = pointer_drives_motion_;
                 } else if (!contact_active) {
                     sync_shift(navigation_shift());
                     const auto motion = engine_.advance(time);
                     if (motion.inertial) {
                         output(motion);
-                    } else if (!post_pending_ && !delivery_timer_) {
+                    } else if (!post_pending_ && !delivery_timer_ && !deadline_armed_) {
                         cancel_motion();
                     }
                 }
@@ -991,9 +1065,7 @@ private:
                 return true;
             }
             if (wp == emergency_id) {
-                if (exact_view_) {
-                    viewport_suspended = true;
-                }
+                navigation_suspended = true;
                 detach();
                 return true;
             }
@@ -1040,6 +1112,15 @@ private:
         return false;
     }
 
+    void deliver_in_view() {
+        POINT cursor{};
+        if (GetCursorPos(&cursor) && in_view(cursor)) {
+            flush_camera();
+        } else {
+            cancel_motion();
+        }
+    }
+
     HWND window_;
     HWND canvas_;
     RECT area_;
@@ -1052,13 +1133,17 @@ private:
     std::size_t held_count_{};
     std::optional<UINT32> last_frame_;
     HANDLE last_device_{};
+    const std::uint64_t tick_origin_{GetTickCount64()};
+    const std::uint64_t time_origin_{now()};
+    const LARGE_INTEGER qpc_frequency_{[] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }()};
+    bool recheck_pointer_{};
     std::uint64_t last_input_{};
     std::uint64_t last_raw_frame_{};
     bool last_shift_{};
     bool owned_{};
     bool pointer_drives_motion_{};
     bool restart_pointer_on_down_{};
-    bool cancelled_{};
+    cad::InputSequence sequence_;
     bool ticking_{};
     bool hotkey_{};
     bool subclassed_{};
@@ -1080,9 +1165,7 @@ private:
     cad::RawTouchpad raw_;
     HWND raw_window_{};
     HANDLE raw_device_{};
-    std::size_t raw_contacts_{};
     bool raw_class_registered_{};
-    bool raw_owned_{};
     bool discarding_stale_input_{};
     UINT motion_message_{};
     std::uint64_t posted_at_{};
@@ -1091,6 +1174,12 @@ private:
     bool awaiting_command_camera_{};
     bool post_pending_{};
     bool delivery_timer_{};
+    bool deadline_armed_{};
+    UINT wake_message_{};
+    cad::CameraWakeup camera_wakeup_;
+    cad::BatchLatency latency_;
+    cad::BatchLatency orbit_latency_;
+    bool first_orbit_pending_{true};
     bool delivery_active_{};
     Counters counters_;
 };
@@ -1121,9 +1210,31 @@ DWORD attach_receiver(HWND root, HWND canvas, RECT area, const Profile& profile,
         return ERROR_NOT_ENOUGH_MEMORY;
     }
 }
+
+HWND fusion_canvas_at(HWND root, POINT screen) {
+    HWND canvas = WindowFromPoint(screen);
+    if (canvas && GetAncestor(canvas, GA_ROOT) == root) {
+        return canvas;
+    }
+    // During startup another window can cover the center of Fusion. Search
+    // within Fusion's own window until the point has no deeper child.
+    canvas = root;
+    for (POINT client = screen; ScreenToClient(canvas, &client); client = screen) {
+        const HWND child = ChildWindowFromPointEx(canvas, client,
+            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+        if (!child || child == canvas) {
+            break;
+        }
+        canvas = child;
+    }
+    return canvas;
+}
 }  // namespace
 
 extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, CameraUpdate camera) noexcept {
+    if (navigation_suspended) {
+        return ERROR_CANCELLED;
+    }
     if (!profile ||
         !(profile->pan_pixels > 0 && profile->pan_pixels <= 5'000) ||
         !(profile->orbit_pixels > 0 && profile->orbit_pixels <= 5'000) ||
@@ -1133,10 +1244,10 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
         profile->inertia_mask < 0 || profile->inertia_mask > 7) {
         return ERROR_INVALID_PARAMETER;
     }
-    const HWND window = GetForegroundWindow();
+    const HWND window = GetAncestor(GetActiveWindow(), GA_ROOTOWNER);
     RECT client{};
     POINT origin{};
-    if (!window || GetWindow(window, GW_OWNER) != nullptr ||
+    if (!window || !IsWindowVisible(window) || !IsWindowEnabled(window) || IsIconic(window) ||
         GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() ||
         !GetClientRect(window, &client) || !ClientToScreen(window, &origin)) {
         return ERROR_INVALID_WINDOW_HANDLE;
@@ -1146,9 +1257,8 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
     const RECT area{origin.x + client.right * 28 / 100, origin.y + client.bottom * 25 / 100,
                     origin.x + client.right * 85 / 100, origin.y + client.bottom * 85 / 100};
     const POINT center{area.left + (area.right - area.left) / 2, area.top + (area.bottom - area.top) / 2};
-    const HWND canvas = WindowFromPoint(center);
-    if (area.left >= area.right || area.top >= area.bottom || !canvas ||
-        GetAncestor(canvas, GA_ROOT) != window ||
+    const HWND canvas = fusion_canvas_at(window, center);
+    if (area.left >= area.right || area.top >= area.bottom ||
         GetWindowThreadProcessId(canvas, nullptr) != GetCurrentThreadId()) {
         return ERROR_INVALID_WINDOW_HANDLE;
     }
@@ -1157,7 +1267,7 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
 
 extern "C" __declspec(dllexport) DWORD cad_attach_viewport(HWND canvas, DWORD inertia_mask, BOOL diagnostics,
                                                          CameraUpdate camera) noexcept {
-    if (viewport_suspended) {
+    if (navigation_suspended) {
         return ERROR_CANCELLED;
     }
     if (!camera || inertia_mask > 7) {
@@ -1175,7 +1285,11 @@ extern "C" __declspec(dllexport) DWORD cad_attach_viewport(HWND canvas, DWORD in
 }
 
 extern "C" __declspec(dllexport) void cad_reset_viewport_suspend() noexcept {
-    viewport_suspended = false;
+    navigation_suspended = false;
+}
+
+extern "C" __declspec(dllexport) BOOL cad_navigation_suspended() noexcept {
+    return navigation_suspended;
 }
 
 extern "C" __declspec(dllexport) void cad_detach() noexcept {
@@ -1183,7 +1297,7 @@ extern "C" __declspec(dllexport) void cad_detach() noexcept {
 }
 
 extern "C" __declspec(dllexport) BOOL cad_active() noexcept {
-    return receiver && (*receiver)->window();
+    return receiver && (*receiver)->active();
 }
 
 extern "C" __declspec(dllexport) std::uint64_t cad_viewport_gesture_id() noexcept {
@@ -1232,5 +1346,13 @@ extern "C" __declspec(dllexport) void cad_navigation_stats(NavigationStats* stat
         *stats = {counts.raw_frames, counts.accepted_frames, counts.claimed_gestures, counts.camera_updates,
                   counts.camera_failures, counts.pan_updates, counts.orbit_updates, counts.zoom_updates,
                   counts.camera_peak_microseconds, counts.stale_input_frames, counts.stale_camera_batches};
+    }
+}
+
+// Separate export preserves both existing diagnostic structure layouts.
+extern "C" __declspec(dllexport) void cad_batch_latency(BOOL first_orbit, std::uint64_t* p95, std::uint64_t* peak) noexcept {
+    if (p95 && peak) {
+        *p95 = receiver ? (*receiver)->latency(first_orbit != FALSE).p95() : 0;
+        *peak = receiver ? (*receiver)->latency(first_orbit != FALSE).peak() : 0;
     }
 }

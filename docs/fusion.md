@@ -6,10 +6,9 @@ Trackpad CAD runs in the **Design** workspace on Windows 11 x64 with a Windows P
 
 1. Extract a Windows x64 package or [build one from source](../README.md#build-from-source). Use the staged `TrackpadCAD` folder, which contains `TrackpadCAD.py`, `TrackpadCAD.manifest`, `profile.json`, the Python helper modules, and `fusion-navigation-recovery.dll`.
 2. Close Fusion. Open `%APPDATA%\Autodesk\Autodesk Fusion 360\API\AddIns` in File Explorer, creating the `AddIns` folder if needed. Copy the entire `TrackpadCAD` folder there. The manifest should be directly inside `AddIns\TrackpadCAD`. [Autodesk's add-in installation guide](https://help.autodesk.com/view/fusion360/ENU/?caas=caas%2Fsfdcarticles%2Fsfdcarticles%2FHow-to-install-an-ADD-IN-and-Script-in-Fusion-360.html)
-3. Start Fusion and open a Design document. Press **Shift+S** to open **Scripts and Add-Ins**, find **TrackpadCAD** under **Add-Ins**, and turn on **Run**. Leave **Run on Startup** off for the first test. [Autodesk's keyboard shortcut reference](https://help.autodesk.com/view/fusion360/ENU/?contextId=GS-KEYBOARD-SHORTCUTS)
-4. Close the dialog and choose **Utilities → Add-Ins → Toggle Trackpad CAD**. With the pointer over the middle of the canvas, try a diagonal two-finger drag, a Shift + two-finger drag, and a pinch.
+3. Start Fusion and open a Design document. Trackpad CAD starts with Fusion and enables navigation when the Design viewport is ready. With the pointer over the middle of the canvas, try a diagonal two-finger drag, a Shift + two-finger drag, and a pinch.
 
-Use the same toggle to turn off navigation, or press **Ctrl+Alt+F12**. Switching Design tabs normally reattaches navigation to the active view. After resizing the Fusion window, toggle the bridge off and on to update its canvas bounds.
+Choose **Utilities → Add-Ins → Toggle Trackpad CAD** to turn navigation off or back on. **Ctrl+Alt+F12** also turns it off for the current session. While enabled, navigation reconnects as needed when you switch Design tabs or finish a command such as Sketch Dimension. To change whether the add-in loads at launch, open **Scripts and Add-Ins** with **Shift+S** and change **Run on Startup** for **TrackpadCAD**. [Autodesk's add-in startup reference](https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/WritingDebugging_UM.htm)
 
 ## Settings
 
@@ -27,11 +26,13 @@ For advanced tuning, disable navigation before editing `profile.json`, then enab
 | --- | --- |
 | TrackpadCAD is missing from Scripts and Add-Ins | Check for an extra folder layer and restart Fusion after copying. |
 | The add-in reports that it cannot load its DLL | Confirm `fusion-navigation-recovery.dll` is alongside the manifest and came from the same x64 package as the Python files. |
-| Fusion still uses its regular gestures | Check that the add-in is running and that **Toggle Trackpad CAD** has enabled navigation. Use the center of an open Design canvas. |
-| Gestures stop during Chamfer or Fillet | Move the pointer over the central canvas. Gestures over the feature palette go to Fusion. If the viewport has changed size, toggle the bridge off and on. |
+| Fusion still uses its regular gestures | Try the center of an open Design canvas. If an earlier installation had **Run on Startup** off, check that setting and start **TrackpadCAD** from **Scripts and Add-Ins**. Use **Toggle Trackpad CAD** to restore navigation after manually turning it off. |
+| Gestures stop during a command or after resizing Fusion | Move the pointer over the central canvas. Gestures over feature palettes go to Fusion. If gestures still fail after the command ends, use **Toggle Trackpad CAD** to reconnect. |
 | Enabling fails after a profile edit | Restore a valid backup or the packaged `profile.json` and enable again. |
 
 Set `"diagnostics": true` in the installed `profile.json` and re-enable navigation to collect aggregate input and camera counters. With the pointer over the canvas, **Ctrl+Alt+F11** sends a synthetic pan, **Ctrl+Alt+F10** a pinch, and **Ctrl+Alt+F9** an orbit. Toggle off or stop the add-in to write `navigation-diagnostics.json` in the add-in folder. It contains aggregate counters and timings without contact positions.
+
+The batch-to-refresh timing starts at the first contributing motion sample and ends when the camera callback returns. Raw HID timing starts when the bridge reads the report. Pointer timing uses the Windows event timestamp. Diagnostics report the 95th percentile of the latest 128 successful updates and the peak since attachment. The first-orbit counters track the first camera update of each orbit separately. Measuring when the frame reaches the display requires a separate presentation trace.
 
 ## Update or uninstall
 

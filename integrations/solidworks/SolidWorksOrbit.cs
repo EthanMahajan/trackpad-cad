@@ -15,6 +15,53 @@ namespace TrackpadCAD
 
         internal void Reset() { pivot = AutomaticHit = null; PickTicks = 0; }
 
+        private readonly Dictionary<IComponent2, double[]> boxes = new Dictionary<IComponent2, double[]>();
+        private DAssemblyDocEvents_Event assemblyEvents;
+        private int modelStamp;
+        private bool dragging;
+        private double[] assemblyBounds;
+
+        internal void TrackAssembly(DAssemblyDocEvents_Event assembly)
+        {
+            var previous = assemblyEvents;
+            assemblyEvents = null;
+            if (previous != null)
+            {
+                try
+                {
+                    previous.ComponentMoveNotify2 -= ComponentsMoved;
+                    previous.DragStateChangeNotify -= DragChanged;
+                    previous.RegenPostNotify -= InvalidateBounds;
+                    previous.ComponentVisibleChangeNotify -= InvalidateBounds;
+                    previous.BodyVisibleChangeNotify -= InvalidateBounds;
+                    previous.ActiveDisplayStateChangePreNotify -= InvalidateBounds;
+                }
+                catch (InvalidComObjectException) { /* The document already closed. */ }
+                catch (COMException) { /* The source can disconnect during teardown. */ }
+            }
+            InvalidateBounds();
+            dragging = false;
+            assemblyEvents = assembly;
+            if (assembly != null)
+            {
+                assembly.ComponentMoveNotify2 += ComponentsMoved;
+                assembly.DragStateChangeNotify += DragChanged;
+                assembly.RegenPostNotify += InvalidateBounds;
+                assembly.ComponentVisibleChangeNotify += InvalidateBounds;
+                assembly.BodyVisibleChangeNotify += InvalidateBounds;
+                assembly.ActiveDisplayStateChangePreNotify += InvalidateBounds;
+            }
+        }
+
+        private int ComponentsMoved(ref object components) { return InvalidateBounds(); }
+        private int DragChanged(bool started) { dragging = started; return InvalidateBounds(); }
+        private int InvalidateBounds()
+        {
+            boxes.Clear();
+            assemblyBounds = null;
+            return 0;
+        }
+
         internal void Apply(IModelDoc2 document, IModelView view, IMathUtility math, NavigationSettings settings,
                             double yaw, double pitch)
         {
@@ -96,10 +143,20 @@ namespace TrackpadCAD
             }
         }
 
-        private static Point? PickSurface(IModelDoc2 document, IModelView view, Point back)
+        private Point? PickSurface(IModelDoc2 document, IModelView view, Point back)
         {
             long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 35 / 1000;
-            var bounds = ModelBounds(document);
+            double[] bounds;
+            if (document is IAssemblyDoc)
+            {
+                int stamp = document.GetUpdateStamp();
+                if (stamp != modelStamp || assemblyEvents == null || dragging)
+                    InvalidateBounds();
+                modelStamp = stamp;
+                bounds = assemblyBounds ?? (assemblyBounds = ModelBounds(document));
+            }
+            else
+                bounds = ModelBounds(document);
             var window = view.GetVisibleBox() as int[];
             if (!FinitePoint(bounds, 0) || !FinitePoint(bounds, 3) || window == null || window.Length != 4 ||
                 window[2] <= window[0] || window[3] <= window[1])
@@ -137,24 +194,32 @@ namespace TrackpadCAD
                     new Ray(point + back * (startDepth - point.Dot(back)), back * -1);
             }
 
-            var hits = new Point?[rays.Length];
-            var depths = Enumerable.Repeat(double.PositiveInfinity, rays.Length).ToArray();
             var part = document as IPartDoc;
-            if (part != null)
-                FindHits(document, rays, hits, depths, part.GetBodies2(-1, true) as object[], null);
-            else if (document is IAssemblyDoc)
+            var bodies = part == null ? null : part.GetBodies2(-1, true) as object[];
+            object[] children = null;
+            if (document is IAssemblyDoc)
             {
                 var root = document.ConfigurationManager.ActiveConfiguration.GetRootComponent3(false);
                 if (root != null)
-                    FindAssemblyHits(document, rays, hits, depths, root.GetChildren() as object[], deadline);
+                    children = root.GetChildren() as object[];
             }
-            for (int i = 0; i < hits.Length; ++i)
-                if (hits[i].HasValue)
-                    return hits[i];
+            for (int pass = 0; pass < 2 && Stopwatch.GetTimestamp() < deadline; ++pass)
+            {
+                var search = pass == 0 ? new[] { rays[0] } : rays.Skip(1).ToArray();
+                var hits = new Point?[search.Length];
+                var depths = Enumerable.Repeat(double.PositiveInfinity, search.Length).ToArray();
+                if (part != null)
+                    FindHits(document, search, hits, depths, bodies, null, deadline);
+                else
+                    FindAssemblyHits(document, search, hits, depths, children, deadline);
+                foreach (var hit in hits)
+                    if (hit.HasValue)
+                        return hit;
+            }
             return null;
         }
 
-        private static void FindAssemblyHits(IModelDoc2 document, Ray[] rays, Point?[] hits,
+        private void FindAssemblyHits(IModelDoc2 document, Ray[] rays, Point?[] hits,
                                              double[] depths, object[] children, long deadline)
         {
             if (children == null)
@@ -166,7 +231,13 @@ namespace TrackpadCAD
                     break;
                 if (component.IsHidden(false) || component.IsSuppressed())
                     continue;
-                var box = component.GetBox(false, false) as double[];
+                double[] box;
+                if (!boxes.TryGetValue(component, out box))
+                {
+                    box = component.GetBox(false, false) as double[];
+                    if (box != null)
+                        boxes[component] = box;
+                }
                 double priority = double.PositiveInfinity;
                 for (int i = 0; i < rays.Length; ++i)
                 {
@@ -197,14 +268,14 @@ namespace TrackpadCAD
                     var transform = component.GetTotalTransform(true);
                     if (bodies != null && transform != null)
                         FindHits(document, rays, hits, depths,
-                            bodies.Where(body => ((IBody2)body).Visible).ToArray(), transform);
+                            bodies.Where(body => ((IBody2)body).Visible).ToArray(), transform, deadline);
                 }
                 catch (COMException) { /* A component may be unavailable during resolve or rebuild. */ }
             }
         }
 
         private static void FindHits(IModelDoc2 document, Ray[] rays, Point?[] hits, double[] depths,
-                                     object[] bodies, MathTransform modelFromComponent)
+                                     object[] bodies, MathTransform modelFromComponent, long deadline)
         {
             if (bodies == null || bodies.Length == 0)
                 return;
@@ -225,6 +296,8 @@ namespace TrackpadCAD
             }
             // Options 0 returns six doubles per hit: body index, ray index, type, and XYZ.
             var dispatchBodies = bodies.Select(body => new DispatchWrapper(body)).ToArray();
+            if (Stopwatch.GetTimestamp() >= deadline)
+                return;
             if (document.Extension.RayIntersections(dispatchBodies, starts, directions, 0, 1e-7, 0, false) <= 0)
                 return;
             var intersections = document.GetRayIntersectionsPoints() as double[];

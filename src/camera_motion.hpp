@@ -3,9 +3,34 @@
 #include "gesture_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
 namespace cad {
+
+constexpr std::uint64_t stale_input_us = 45'000;
+
+class BatchLatency {
+public:
+    void record(std::uint64_t elapsed) {
+        samples_[next_] = elapsed;
+        next_ = (next_ + 1) % samples_.size();
+        count_ = std::min(samples_.size(), count_ + 1);
+        peak_ = std::max(peak_, elapsed);
+    }
+    std::uint64_t peak() const { return peak_; }
+    std::uint64_t p95() const {
+        if (!count_) return 0;
+        auto sorted = samples_;
+        const auto index = (95 * count_ + 99) / 100 - 1;
+        std::nth_element(sorted.begin(), sorted.begin() + index, sorted.begin() + count_);
+        return sorted[index];
+    }
+private:
+    std::array<std::uint64_t, 128> samples_{};
+    std::size_t count_{}, next_{};
+    std::uint64_t peak_{};
+};
 
 constexpr std::uint64_t initial_camera_cost = 8'334;
 constexpr std::uint64_t maximum_camera_cost = 20'000;
@@ -47,8 +72,9 @@ public:
         }
     }
     bool expired(std::uint64_t now) const {
-        return !empty() && now >= started_ && now - started_ > 45'000;
+        return !empty() && now >= started_ && now - started_ > stale_input_us;
     }
+    std::uint64_t started() const { return started_; }
 
     bool empty() const {
         return pending_.translation.x == 0 && pending_.translation.y == 0 && pending_.log_zoom == 0;

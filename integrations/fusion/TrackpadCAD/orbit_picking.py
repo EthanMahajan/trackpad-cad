@@ -1,6 +1,7 @@
 """Pick a nearby visible surface in Fusion's assembly coordinate system."""
 
 from math import isfinite
+from itertools import chain
 from time import perf_counter_ns
 
 import adsk.core
@@ -13,7 +14,7 @@ def _vec(point):
     return Vec(point.x, point.y, point.z)
 
 
-def _first_hit(component, origin, direction, world_transform=None):
+def _first_hit(component, origin, direction, deadline, world_transform=None):
     start = adsk.core.Point3D.create(*origin)
     ray = adsk.core.Vector3D.create(*direction)
     if world_transform is not None:
@@ -21,6 +22,8 @@ def _first_hit(component, origin, direction, world_transform=None):
         if not inverse.invert() or not start.transformBy(inverse) or not ray.transformBy(inverse):
             return None
     hits = adsk.core.ObjectCollection.create()
+    if perf_counter_ns() >= deadline:
+        return None
     component.findBRepUsingRay(start, ray, adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1, True, hits)
     if not hits.count:
         return None
@@ -33,37 +36,58 @@ def _first_hit(component, origin, direction, world_transform=None):
     return position if all(map(isfinite, position)) else None
 
 
-def visible_orbit_pivot(root, eye, target, up, width, height, ortho):
+def _visible_bounds(occurrences, cache, deadline):
+    result = []
+    for occurrence in occurrences:
+        if perf_counter_ns() >= deadline:
+            break
+        path = occurrence.fullPathName
+        if not occurrence.isVisible:
+            cache.pop(path, None)
+            continue
+        component = occurrence.component
+        transform = occurrence.transform2
+        signature = (component.revisionId, tuple(transform.asArray()))
+        cached = cache.get(path)
+        if cached is None or cached[0] != signature:
+            if perf_counter_ns() >= deadline:
+                break
+            bounds = occurrence.boundingBox
+            if bounds is None:
+                cache.pop(path, None)
+                continue
+            cached = cache[path] = (signature, _vec(bounds.minPoint), _vec(bounds.maxPoint))
+        result.append((component, transform, cached[1], cached[2]))
+    return result
+
+
+def visible_orbit_pivot(root, eye, target, up, width, height, ortho, cache):
     # Limit extra work after the center check on large assemblies. A single
     # synchronous call into Fusion may itself run longer than this budget.
     deadline = perf_counter_ns() + 20_000_000
     rays = orbit_pick_rays(eye, target, up, width, height, ortho)
     origin, direction = next(rays)
-    center_hit = _first_hit(root, origin, direction)
-    occurrences = root.allOccurrences
-    visible_bounds = []
-    for occurrence in occurrences:
-        if perf_counter_ns() >= deadline:
-            break
-        if occurrence.isVisible:
-            bounds = occurrence.boundingBox
-            if bounds is not None:
-                visible_bounds.append((occurrence, _vec(bounds.minPoint), _vec(bounds.maxPoint)))
+    center_hit = _first_hit(root, origin, direction, deadline)
+    remaining = deadline - perf_counter_ns()
+    if remaining <= 0:
+        return center_hit
+    # Reserve a share of the remaining time for a real surface intersection.
+    visible_bounds = _visible_bounds(root.allOccurrences, cache, deadline - remaining // 2)
 
-    for index, (origin, direction) in enumerate(((origin, direction), *rays)):
+    for index, (origin, direction) in enumerate(chain(((origin, direction),), rays)):
         if index > 0 and perf_counter_ns() >= deadline:
             break
-        hit = center_hit if index == 0 else _first_hit(root, origin, direction)
+        hit = center_hit if index == 0 else _first_hit(root, origin, direction, deadline)
         distance = (hit - origin).dot(direction) if hit is not None else float('inf')
         candidates = []
-        for occurrence, minimum, maximum in visible_bounds:
+        for component, transform, minimum, maximum in visible_bounds:
             entry = ray_box_entry(origin, direction, minimum, maximum)
             if entry is not None and entry < distance:
-                candidates.append((entry, occurrence))
-        for candidate_index, (entry, occurrence) in enumerate(sorted(candidates, key=lambda item: item[0])):
-            if entry >= distance or (candidate_index > 0 and perf_counter_ns() >= deadline):
+                candidates.append((entry, component, transform))
+        for entry, component, transform in sorted(candidates, key=lambda item: item[0]):
+            if entry >= distance or perf_counter_ns() >= deadline:
                 break
-            point = _first_hit(occurrence.component, origin, direction, occurrence.transform2)
+            point = _first_hit(component, origin, direction, deadline, transform)
             if point is not None:
                 depth = (point - origin).dot(direction)
                 if 0 < depth < distance:

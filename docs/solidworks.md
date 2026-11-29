@@ -38,6 +38,8 @@ Open **Tools → TrackpadCAD → Settings...**. **OK** applies changes and saves
 
 To enable diagnostics, create an empty file called `solidworks-diagnostics.enabled` in `%LOCALAPPDATA%\TrackpadCAD` before loading the add-in. The add-in writes aggregate counters to `solidworks-navigation.log` in that directory. With the pointer over the graphics area, **Ctrl+Alt+F7** sends a synthetic pan, **Ctrl+Alt+F6** a pinch, and **Ctrl+Alt+F5** an orbit. Delete the marker and reload the add-in to stop logging.
 
+The batch-to-redraw timing starts at the first contributing motion sample and ends when the camera callback returns. Raw HID timing starts when the bridge reads the report. Pointer timing uses the Windows event timestamp. The log includes the 95th percentile of the latest 128 successful updates and the peak since attachment, with separate values for the first update of each orbit. Measuring when the frame reaches the display requires a separate presentation trace.
+
 ## Update or uninstall
 
 Close SOLIDWORKS and run the install command from the new package to update the add-in. To uninstall, run the following command from a staged `SolidWorks` folder in administrator 64-bit Windows PowerShell with SOLIDWORKS closed. It unregisters the add-in and removes the installed DLLs. Preferences are stored separately for each Windows user.

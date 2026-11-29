@@ -28,6 +28,7 @@ public:
     std::wstring describe() const;
     const RawStats& stats() const { return stats_; }
     void reset_stats();
+    void discard_partial_frames();
 
 private:
     struct Slot {

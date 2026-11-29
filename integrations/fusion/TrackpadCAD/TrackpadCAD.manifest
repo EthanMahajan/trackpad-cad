@@ -4,7 +4,7 @@
   "author": "Trackpad CAD contributors",
   "description": { "": "Experimental two-finger navigation on Windows Precision Touchpads." },
   "version": "0.1.0",
-  "runOnStartup": false,
+  "runOnStartup": true,
   "supportedOS": "windows",
   "editEnabled": true
 }

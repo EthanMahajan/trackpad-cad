@@ -2,10 +2,15 @@ from math import exp, hypot, isclose, pi, radians, sin
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, PropertyMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations/fusion/TrackpadCAD'))
-from camera_math import Vec, Y_UP, Z_UP, orbit_pick_rays, ray_box_entry, transform, zoom_anchor_on_target_plane
-from navigation_settings import camera_options, response_options
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations/fusion'))
+from TrackpadCAD.camera_math import Vec, Y_UP, Z_UP, orbit_pick_rays, ray_box_entry, transform, zoom_anchor_on_target_plane
+from TrackpadCAD.navigation_settings import camera_options, response_options
+
+with patch.dict(sys.modules, {name: Mock() for name in ('adsk', 'adsk.core', 'adsk.fusion')}):
+    from TrackpadCAD import orbit_picking
 
 
 class CameraMathTest(unittest.TestCase):
@@ -64,6 +69,42 @@ class CameraMathTest(unittest.TestCase):
         self.assertEqual(ray_box_entry(self.eye, direction, Vec(-1, -1, 2), Vec(1, 1, 4)), 6)
         self.assertIsNone(ray_box_entry(self.eye, direction, Vec(2, -1, 2), Vec(4, 1, 4)))
         self.assertIsNone(ray_box_entry(self.eye, direction, Vec(-1, -1, 12), Vec(1, 1, 14)))
+
+    def test_occurrence_bounds_revalidate_geometry_placement_and_visibility(self):
+        occurrence = Mock(fullPathName='Part:1', isVisible=True)
+        occurrence.component.revisionId = 'A'
+        occurrence.transform2.asArray.return_value = [1, 0, 0]
+        box = PropertyMock(return_value=SimpleNamespace(minPoint=self.target, maxPoint=self.eye))
+        type(occurrence).boundingBox = box
+        cache = {}
+        def collect():
+            return orbit_picking._visible_bounds([occurrence], cache, float('inf'))
+        self.assertEqual(collect(), collect())
+        self.assertEqual(box.call_count, 1)
+        occurrence.component.revisionId = 'B'
+        collect()
+        occurrence.transform2.asArray.return_value = [1, 0, 2]
+        collect()
+        occurrence.isVisible = False
+        self.assertEqual(collect(), [])
+        self.assertFalse(cache)
+        occurrence.isVisible = True
+        collect()
+        self.assertEqual(box.call_count, 4)
+
+    def test_center_hit_skips_neighbor_rays_and_expensive_pick_respects_budget(self):
+        root = SimpleNamespace(allOccurrences=[])
+        def pick():
+            return orbit_picking.visible_orbit_pivot(root, self.eye, self.target, self.up, 10, 5, True, {})
+        with patch.object(orbit_picking, '_first_hit', return_value=self.target) as intersect:
+            self.assertEqual(pick(), self.target)
+            self.assertEqual(intersect.call_count, 1)
+        candidate = (Mock(), Mock(), Vec(-1, -1, 2), Vec(1, 1, 4))
+        with patch.object(orbit_picking, '_visible_bounds', return_value=[candidate]), \
+             patch.object(orbit_picking, 'perf_counter_ns', side_effect=[0, 1, 21_000_000, 21_000_000]), \
+             patch.object(orbit_picking, '_first_hit', return_value=None) as intersect:
+            self.assertIsNone(pick())
+            self.assertEqual(intersect.call_count, 1)
 
     def test_diagonal_pan_in_camera_space(self):
         eye, target, up, width, height = transform(

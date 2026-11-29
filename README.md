@@ -16,7 +16,7 @@ Use an extracted Windows x64 package if one is available on the repository's Git
 
 | CAD application | Install from the package | Supported workspace |
 | --- | --- | --- |
-| Autodesk Fusion | Copy `TrackpadCAD` into your Fusion AddIns folder, run the add-in, then toggle navigation on. [Fusion installation guide](docs/fusion.md) | Design workspace |
+| Autodesk Fusion | Copy `TrackpadCAD` into your Fusion AddIns folder and start Fusion. Navigation turns on automatically in Design. [Fusion installation guide](docs/fusion.md) | Design workspace |
 | SOLIDWORKS | Run the PowerShell installer in `SolidWorks` as an administrator and enable the add-in in SOLIDWORKS. [SOLIDWORKS installation guide](docs/solidworks.md) | Parts and assemblies. Tested on SOLIDWORKS 2026 SP5.2. |
 
 For a first test, open a small model and try each gesture with the pointer over the graphics area. Both add-ins offer sensitivity, axis inversion, orbit center, and pan and pinch response settings. See the guides for shortcuts, known limits, and removal instructions.

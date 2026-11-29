@@ -35,8 +35,9 @@ _camera_options = None
 _model_up = Z_UP
 _orbit_gesture = None
 _orbit_pivot = None
+_orbit_bounds = {}
 _diagnostics = False
-_resume_requested = False
+_navigation_enabled = False
 _resume_event_registered = False
 _attach_us = 0
 _readback_changes = 0
@@ -123,6 +124,11 @@ def report_diagnostics():
     counts = Counters()
     _native.cad_counters(ctypes.byref(counts))
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
+    p95, peak = ctypes.c_uint64(), ctypes.c_uint64()
+    for first_orbit, label in ((False, 'batch'), (True, 'first_orbit')):
+        _native.cad_batch_latency(first_orbit, ctypes.byref(p95), ctypes.byref(peak))
+        values[f'{label}_to_refresh_p95_microseconds'] = p95.value
+        values[f'{label}_to_refresh_peak_microseconds'] = peak.value
     values['active'] = bool(_native.cad_active())
     values['attach_microseconds'] = _attach_us
     values['camera_readback_changes'] = _readback_changes
@@ -150,7 +156,7 @@ def resolve_pivot(app, center, eye, target, up, width, height, ortho):
     design = adsk.fusion.Design.cast(app.activeProduct)
     root = design.rootComponent if design is not None else None
     if center == 'automatic':
-        return visible_orbit_pivot(root, eye, target, up, width, height, ortho) if root is not None else None
+        return visible_orbit_pivot(root, eye, target, up, width, height, ortho, _orbit_bounds) if root is not None else None
     if center == 'selection':
         selections = app.userInterface.activeSelections
         for index in range(selections.count - 1, -1, -1):
@@ -308,15 +314,20 @@ def bind(event, handler):
     _bindings.append((event, handler))
 
 
+def design_view_ready(app):
+    workspace = app.userInterface.activeWorkspace
+    viewport = app.activeViewport
+    return (workspace and workspace.id == DESIGN_WORKSPACE_ID and viewport and
+            viewport.width >= 200 and viewport.height >= 200)
+
+
 def attach_view(app):
     global _camera_options, _diagnostics, _model_up, _attach_us
     global _readback_changes, _viewport_refreshes, _cursor_zoom_updates, _cursor_zoom_peak_drift
     global _scene_update_peak_us, _orbit_gesture, _orbit_pick_hits, _orbit_pick_peak_us, _orbit_pivot_peak_drift
     started = perf_counter_ns()
-    workspace = app.userInterface.activeWorkspace
-    viewport = app.activeViewport
-    if (not workspace or workspace.id != DESIGN_WORKSPACE_ID or not viewport or
-            viewport.width < 200 or viewport.height < 200):
+    _orbit_bounds.clear()
+    if not design_view_ready(app):
         raise RuntimeError('Open a Design viewport before enabling Trackpad CAD.')
     data = read_settings()
     profile, backend, _camera_options, _diagnostics = read_profile(data)
@@ -344,15 +355,16 @@ def attach_view(app):
 
 
 def toggle():
-    global _resume_requested
+    global _navigation_enabled
     app = adsk.core.Application.get()
-    _resume_requested = False
+    _navigation_enabled = False
     if _native.cad_active():
-        report_diagnostics()
-        _native.cad_detach()
+        detach_view()
         app.log('Trackpad CAD disabled.')
     else:
+        _native.cad_reset_viewport_suspend()
         attach_view(app)
+        _navigation_enabled = True
 
 
 class ToggleExecuted(adsk.core.CommandEventHandler):
@@ -509,17 +521,20 @@ class SettingsCreated(adsk.core.CommandCreatedEventHandler):
             adsk.core.Application.get().userInterface.messageBox(str(error), 'Trackpad CAD Settings')
 
 
+def detach_view():
+    _orbit_bounds.clear()
+    report_diagnostics()
+    _native.cad_detach()
+
+
 class DocumentDeactivating(adsk.core.DocumentEventHandler):
     def notify(self, args):
-        global _resume_requested
         if _native is not None and _native.cad_active():
-            _resume_requested = True
-            report_diagnostics()
-            _native.cad_detach()
+            detach_view()
 
 
 def request_resume():
-    if _resume_requested:
+    if _navigation_enabled and _native is not None and not _native.cad_navigation_suspended():
         adsk.core.Application.get().fireCustomEvent(RESUME_EVENT_ID)
 
 
@@ -530,6 +545,14 @@ class DocumentActivated(adsk.core.DocumentEventHandler):
 
 class WorkspaceActivated(adsk.core.WorkspaceEventHandler):
     def notify(self, args):
+        if args.workspace.id == DESIGN_WORKSPACE_ID:
+            request_resume()
+        elif _native is not None and _native.cad_active():
+            detach_view()
+
+
+class StartupCompleted(adsk.core.ApplicationEventHandler):
+    def notify(self, args):
         request_resume()
 
 
@@ -537,25 +560,29 @@ class CommandBoundary(adsk.core.ApplicationCommandEventHandler):
     def notify(self, args):
         global _orbit_gesture
         _orbit_gesture = None
+        _orbit_bounds.clear()
         if _native is not None:
             _native.cad_command_boundary()
 
 
+class CommandTerminated(CommandBoundary):
+    def notify(self, args):
+        super().notify(args)
+        # Fusion can finish replacing its canvas after the command event.
+        request_resume()
+
+
 class ResumeNavigation(adsk.core.CustomEventHandler):
     def notify(self, args):
-        global _resume_requested
-        if not _resume_requested or _native is None:
+        if (not _navigation_enabled or _native is None or _native.cad_navigation_suspended() or
+                _native.cad_active()):
             return
         app = adsk.core.Application.get()
-        workspace = app.userInterface.activeWorkspace
-        if not workspace or workspace.id != DESIGN_WORKSPACE_ID:
-            return
         try:
-            if not _native.cad_active():
+            if app.isStartupComplete and design_view_ready(app):
                 attach_view(app)
-            _resume_requested = False
         except Exception as error:
-            app.log(f'Trackpad CAD could not resume on this tab. {error}')
+            app.log(f'Trackpad CAD could not attach to the Design viewport. {error}')
 
 
 def add_control(ui, panel, command_id, name, description, created, *, promote=False):
@@ -569,7 +596,7 @@ def add_control(ui, panel, command_id, name, description, created, *, promote=Fa
 
 
 def run(context):
-    global _native, _execute, _resume_event_registered
+    global _native, _execute, _navigation_enabled, _resume_event_registered
     app = adsk.core.Application.get()
     ui = app.userInterface
     try:
@@ -580,9 +607,15 @@ def run(context):
         _native.cad_detach.restype = None
         _native.cad_active.argtypes = []
         _native.cad_active.restype = wintypes.BOOL
+        _native.cad_navigation_suspended.argtypes = []
+        _native.cad_navigation_suspended.restype = wintypes.BOOL
+        _native.cad_reset_viewport_suspend.argtypes = []
+        _native.cad_reset_viewport_suspend.restype = None
         _native.cad_command_boundary.argtypes = []
         _native.cad_command_boundary.restype = None
         _native.cad_counters.argtypes = [ctypes.POINTER(Counters)]
+        _native.cad_batch_latency.argtypes = [wintypes.BOOL, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        _native.cad_batch_latency.restype = None
         _native.cad_counters.restype = None
         _native.cad_viewport_gesture_id.argtypes = []
         _native.cad_viewport_gesture_id.restype = ctypes.c_uint64
@@ -594,7 +627,7 @@ def run(context):
             raise RuntimeError('Fusion’s Design Utilities panel is unavailable.')
         _execute = ToggleExecuted()
         add_control(ui, panel, COMMAND_ID, 'Toggle Trackpad CAD',
-                    'Enable navigation in the central Design viewport.', ToggleCreated(), promote=True)
+                    'Turn navigation in the central Design viewport on or off.', ToggleCreated(), promote=True)
         add_control(ui, panel, SETTINGS_ID, 'Trackpad CAD Settings',
                     'Set directions, orbit and zoom behavior, and speed response.', SettingsCreated())
         resume_event = app.registerCustomEvent(RESUME_EVENT_ID)
@@ -606,15 +639,21 @@ def run(context):
         bind(app.documentActivated, DocumentActivated())
         bind(ui.workspaceActivated, WorkspaceActivated())
         bind(ui.commandStarting, CommandBoundary())
-        bind(ui.commandTerminated, CommandBoundary())
+        bind(ui.commandTerminated, CommandTerminated())
+        bind(app.startupCompleted, StartupCompleted())
+        _native.cad_reset_viewport_suspend()
+        _navigation_enabled = True
+        if app.isStartupComplete:
+            request_resume()
     except Exception:
         stop(context)
         ui.messageBox(traceback.format_exc(), 'Trackpad CAD')
 
 
 def stop(context):
-    global _native, _execute, _resume_requested, _resume_event_registered
-    _resume_requested = False
+    global _native, _execute, _navigation_enabled, _resume_event_registered
+    _navigation_enabled = False
+    _orbit_bounds.clear()
     if _native is not None and hasattr(_native, 'cad_detach'):
         report_diagnostics()
         _native.cad_detach()

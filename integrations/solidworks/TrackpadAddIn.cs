@@ -38,6 +38,7 @@ namespace TrackpadCAD
         private bool diagnostics;
         private long lastReportedUpdates;
         private long peakRedrawTicks;
+        private string pendingPickReport;
         private static IntPtr nativeModule;
         private const int SettingsGroupId = 100;
         private ICommandManager commands;
@@ -255,6 +256,8 @@ namespace TrackpadCAD
             {
                 viewport = handle;
                 view = active;
+                if (type == 2)
+                    orbit.TrackAssembly(document as DAssemblyDocEvents_Event);
                 lastReportedUpdates = 0;
                 peakRedrawTicks = 0;
                 Report("viewport attached");
@@ -279,6 +282,7 @@ namespace TrackpadCAD
             view = null;
             viewport = IntPtr.Zero;
             orbit.Reset();
+            orbit.TrackAssembly(null);
             orbitGesture = 0;
         }
 
@@ -317,8 +321,8 @@ namespace TrackpadCAD
                     orbit.Apply(document, active, math, settings, SolidWorksCamera.Limit(x * gain * settings.Sign(Direction.OrbitX), 0.35),
                         SolidWorksCamera.Limit(y * gain * settings.Sign(Direction.OrbitY), 0.35));
                     if (diagnostics && newOrbit && settings.Center == OrbitCenter.Automatic)
-                        Report(string.Format("orbitSurfaceHit={0} orbitPickUs={1:F0}",
-                            orbit.AutomaticHit.HasValue, orbit.PickTicks * 1e6 / Stopwatch.Frequency));
+                        pendingPickReport = string.Format(" orbitSurfaceHit={0} orbitPickUs={1:F0}",
+                            orbit.AutomaticHit.HasValue, orbit.PickTicks * 1e6 / Stopwatch.Frequency);
                 }
                 SolidWorksCamera.ApplyPanAndZoom(active, drag, x, y, logZoom, settings, canvas, anchorX, anchorY);
                 long redrawStarted = diagnostics ? Stopwatch.GetTimestamp() : 0;
@@ -348,11 +352,16 @@ namespace TrackpadCAD
             if (updates == lastReportedUpdates)
                 return;
             lastReportedUpdates = updates;
+            ulong p95, peak, firstOrbitP95, firstOrbitPeak;
+            Native.cad_batch_latency(0, out p95, out peak);
+            Native.cad_batch_latency(1, out firstOrbitP95, out firstOrbitPeak);
             Report(string.Format("raw={0} pointer={1} claimed={2} camera={3} failed={4} " +
-                "pan={5} orbit={6} zoom={7} peakCameraUs={8} staleInput={9} staleMotion={10} peakRedrawUs={11:F0}",
+                "pan={5} orbit={6} zoom={7} peakCameraUs={8} staleInput={9} staleMotion={10} peakRedrawUs={11:F0} " +
+                "batchToRedrawP95Us={12} batchToRedrawPeakUs={13} firstOrbitToRedrawP95Us={14} firstOrbitToRedrawPeakUs={15}",
                 stats.RawFrames, stats.PointerFrames, stats.Claimed, stats.Updates, stats.Failures,
                 stats.Pan, stats.Orbit, stats.Zoom, stats.PeakCameraUs, stats.StaleInput, stats.StaleMotion,
-                peakRedrawTicks * 1e6 / Stopwatch.Frequency));
+                peakRedrawTicks * 1e6 / Stopwatch.Frequency, p95, peak, firstOrbitP95, firstOrbitPeak) + pendingPickReport);
+            pendingPickReport = null;
         }
 
         private void Report(string message)
@@ -461,5 +470,8 @@ namespace TrackpadCAD
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void cad_navigation_stats(out NavigationStats stats);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void cad_batch_latency(int firstOrbit, out ulong p95, out ulong peak);
     }
 }
