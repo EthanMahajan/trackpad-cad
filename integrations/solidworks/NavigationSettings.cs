@@ -10,7 +10,7 @@ using Microsoft.Win32;
 namespace TrackpadCAD
 {
     internal enum OrbitStyle { ConstrainedY, ConstrainedZ, Free }
-    internal enum OrbitCenter { View, Model, Selection }
+    internal enum OrbitCenter { View, Model, Selection, Automatic }
     internal enum ZoomTarget { View, Cursor }
     [Flags]
     internal enum Direction { None = 0, PanX = 1, PanY = 2, OrbitX = 4, OrbitY = 8, Zoom = 16 }
@@ -65,7 +65,7 @@ namespace TrackpadCAD
         internal const int MinimumPercent = 25;
         internal const int MaximumPercent = 400;
         internal static readonly NavigationSettings Defaults = new NavigationSettings(100, 100, 100, false,
-            OrbitStyle.ConstrainedY, OrbitCenter.View);
+            OrbitStyle.ConstrainedY, OrbitCenter.Automatic);
 
         internal readonly int PanPercent;
         internal readonly int OrbitPercent;
@@ -177,7 +177,8 @@ namespace TrackpadCAD
         private readonly CheckBox orbitY = Invert("Invert orbit Y");
         private readonly CheckBox zoomDirection = Invert("Invert pinch zoom");
         private readonly ComboBox style = Choices("Orbit behavior", "Constrained (Y up)", "Constrained (Z up)", "Free");
-        private readonly ComboBox center = Choices("Orbit center", "View center", "Model center", "Selected point");
+        private readonly ComboBox center = Choices("Orbit center", "View center", "Model center", "Selected point",
+            "Automatic (near view center)");
         private readonly ComboBox zoomAt = Choices("Zoom target", "View center", "Cursor");
         private readonly ResponseControls panCurve = new ResponseControls(true);
         private readonly ResponseControls zoomCurve = new ResponseControls(false);

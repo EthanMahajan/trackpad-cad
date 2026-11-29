@@ -309,12 +309,16 @@ namespace TrackpadCAD
                 if (drag == 2 && (x != 0 || y != 0))
                 {
                     var gesture = Native.cad_viewport_gesture_id();
-                    if (orbitGesture != gesture)
+                    bool newOrbit = orbitGesture != gesture;
+                    if (newOrbit)
                         orbit.Reset();
                     orbitGesture = gesture;
                     double gain = 3.0 * settings.OrbitPercent / 100;
                     orbit.Apply(document, active, math, settings, SolidWorksCamera.Limit(x * gain * settings.Sign(Direction.OrbitX), 0.35),
                         SolidWorksCamera.Limit(y * gain * settings.Sign(Direction.OrbitY), 0.35));
+                    if (diagnostics && newOrbit && settings.Center == OrbitCenter.Automatic)
+                        Report(string.Format("orbitSurfaceHit={0} orbitPickUs={1:F0}",
+                            orbit.AutomaticHit.HasValue, orbit.PickTicks * 1e6 / Stopwatch.Frequency));
                 }
                 SolidWorksCamera.ApplyPanAndZoom(active, drag, x, y, logZoom, settings, canvas, anchorX, anchorY);
                 long redrawStarted = diagnostics ? Stopwatch.GetTimestamp() : 0;
