@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trackpad CAD — Onshape</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <div>
+        <h1>Trackpad CAD</h1>
+        <p class="subtitle">Onshape · macOS Trackpad</p>
+      </div>
+      <label class="switch" title="Enable or disable trackpad navigation">
+        <input type="checkbox" id="enabled" />
+        <span class="slider-track"></span>
+      </label>
+    </header>
+
+    <section class="section">
+      <label class="field">
+        <span class="field-label">Onshape Mouse Preset</span>
+        <select id="mousePreset">
+          <option value="onshape">Onshape Default (Right=Orbit, Middle=Pan)</option>
+          <option value="solidworks">SOLIDWORKS (Middle=Orbit, Ctrl+Middle=Pan)</option>
+          <option value="fusion">Fusion (Shift+Middle=Orbit, Middle=Pan)</option>
+        </select>
+      </label>
+
+      <div class="field">
+        <span class="field-label">Default Two-Finger Drag <span class="hint">(Shift does the other)</span></span>
+        <div class="segmented" role="group" aria-label="Default two-finger action">
+          <button type="button" class="seg-btn" data-action="orbit" id="actionOrbit">Orbit</button>
+          <button type="button" class="seg-btn" data-action="pan" id="actionPan">Pan</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="range-field">
+        <div class="range-header">
+          <label for="orbitGain">Orbit Gain</label>
+          <span class="value" id="orbitGainValue">1.00×</span>
+        </div>
+        <input type="range" id="orbitGain" min="0.25" max="4.0" step="0.05" />
+      </div>
+
+      <div class="range-field">
+        <div class="range-header">
+          <label for="panGain">Pan Gain</label>
+          <span class="value" id="panGainValue">1.00×</span>
+        </div>
+        <input type="range" id="panGain" min="0.25" max="4.0" step="0.05" />
+      </div>
+
+      <div class="range-field">
+        <div class="range-header">
+          <label for="zoomGain">Zoom Gain</label>
+          <span class="value" id="zoomGainValue">1.00×</span>
+        </div>
+        <input type="range" id="zoomGain" min="0.25" max="4.0" step="0.05" />
+      </div>
+    </section>
+
+    <section class="section">
+      <span class="field-label">Axis Inversion</span>
+      <div class="checks-grid">
+        <label class="check"><input type="checkbox" id="invertOrbitX" /> Invert Orbit X</label>
+        <label class="check"><input type="checkbox" id="invertOrbitY" /> Invert Orbit Y</label>
+        <label class="check"><input type="checkbox" id="invertPanX" /> Invert Pan X</label>
+        <label class="check"><input type="checkbox" id="invertPanY" /> Invert Pan Y</label>
+        <label class="check"><input type="checkbox" id="invertZoom" /> Invert Zoom</label>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <button type="button" id="resetBtn" class="btn-secondary">Reset to Defaults</button>
+      <span class="status" id="statusText">Saved</span>
+    </footer>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

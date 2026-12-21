@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Trackpad CAD for Onshape",
+  "version": "0.1.0",
+  "description": "Two-finger macOS trackpad viewport navigation (pan, orbit, zoom) for Onshape.",
+  "permissions": [
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://cad.onshape.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Trackpad CAD Settings",
+    "default_popup": "popup.html"
+  }
+}
