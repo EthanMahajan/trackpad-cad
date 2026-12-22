@@ -111,9 +111,10 @@
   // 2. Onshape Canvas Driver (synthetic Pointer/Mouse/Wheel dispatch)
   // ============================================================================
 
-  const DRAG_IDLE_TIMEOUT_MS = 80;
+  const DRAG_IDLE_TIMEOUT_MS = 55;
   const CONTEXT_MENU_SUPPRESS_MS = 150;
   const EDGE_RECENTER_MARGIN_PX = 50;
+  const SYNTHETIC_POINTER_ID = 1;
 
   // Track synthetic WheelEvents dispatched by this driver so the capture-phase
   // wheel listener never intercepts our own zoom events.
@@ -126,6 +127,8 @@
       this.idleTimer = null;
       this.lastDragEndTime = 0;
       this.isDispatchingSyntheticWheel = false;
+      this._moveSuppressorsAttached = false;
+      this._onSuppressMove = this._onSuppressMove.bind(this);
     }
 
     isDragging() {
@@ -196,79 +199,118 @@
         clearTimeout(this.idleTimer);
         this.idleTimer = null;
       }
-      if (!this.activeDrag) return;
+      if (!this.activeDrag) {
+        this._detachMoveSuppressors();
+        return;
+      }
 
       const { canvas, x, y, preset } = this.activeDrag;
-      if (canvas && canvas.isConnected) {
-        this._dispatchPointerAndMouse("up", canvas, x, y, {
-          button: preset.button,
-          buttons: 0,
-          ctrlKey: preset.ctrlKey,
-          shiftKey: preset.shiftKey,
-        });
+      try {
+        if (canvas && canvas.isConnected) {
+          this._dispatchPointerAndMouse("up", canvas, x, y, {
+            button: preset.button,
+            buttons: 0,
+            ctrlKey: preset.ctrlKey,
+            shiftKey: preset.shiftKey,
+          });
+        }
+      } finally {
+        this.activeDrag = null;
+        this.lastDragEndTime = performance.now();
+        this._detachMoveSuppressors();
       }
-      this.activeDrag = null;
-      this.lastDragEndTime = performance.now();
+    }
+
+    _attachMoveSuppressors() {
+      if (this._moveSuppressorsAttached) return;
+      window.addEventListener("pointermove", this._onSuppressMove, {
+        capture: true,
+        passive: false,
+      });
+      window.addEventListener("mousemove", this._onSuppressMove, {
+        capture: true,
+        passive: false,
+      });
+      this._moveSuppressorsAttached = true;
+    }
+
+    _detachMoveSuppressors() {
+      if (!this._moveSuppressorsAttached) return;
+      window.removeEventListener("pointermove", this._onSuppressMove, { capture: true });
+      window.removeEventListener("mousemove", this._onSuppressMove, { capture: true });
+      this._moveSuppressorsAttached = false;
+    }
+
+    _onSuppressMove(e) {
+      // Block real OS cursor movement during a synthetic drag so lifting a
+      // finger or tiny jitter cannot snap the camera back to the drag origin.
+      if (this.activeDrag && e.isTrusted) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
     }
 
     _startDrag(mode, canvas, anchorX, anchorY) {
       const settings = this.getSettings();
       const presetGroup = MOUSE_PRESETS[settings.mousePreset] || MOUSE_PRESETS.onshape;
       const preset = presetGroup[mode];
-      const rect = canvas.getBoundingClientRect();
-      const margin = this._effectiveMargin(rect);
 
-      // Keep the initial virtual cursor safely away from canvas edges.
-      let x = anchorX;
-      let y = anchorY;
-      if (
-        x < rect.left + margin ||
-        x > rect.right - margin ||
-        y < rect.top + margin ||
-        y > rect.bottom - margin
-      ) {
-        x = rect.left + rect.width * 0.5;
-        y = rect.top + rect.height * 0.5;
+      // Always initialize the virtual cursor at the real incoming cursor position.
+      this.activeDrag = { mode, canvas, x: anchorX, y: anchorY, preset };
+      this._attachMoveSuppressors();
+      try {
+        this._dispatchPointerAndMouse("down", canvas, anchorX, anchorY, preset);
+      } catch (err) {
+        this.activeDrag = null;
+        this._detachMoveSuppressors();
+        throw err;
       }
+    }
 
-      this.activeDrag = { mode, canvas, x, y, preset };
-      this._dispatchPointerAndMouse("down", canvas, x, y, preset);
+    _recenterDrag(rect) {
+      if (!this.activeDrag) return;
+      const { canvas, x, y, preset } = this.activeDrag;
+
+      // Release at the current virtual position, move (vx, vy) to canvas center,
+      // and immediately re-acquire without dispatching a pointermove/mousemove.
+      this._dispatchPointerAndMouse("up", canvas, x, y, {
+        button: preset.button,
+        buttons: 0,
+        ctrlKey: preset.ctrlKey,
+        shiftKey: preset.shiftKey,
+      });
+
+      const centerX = rect.left + rect.width * 0.5;
+      const centerY = rect.top + rect.height * 0.5;
+      this.activeDrag.x = centerX;
+      this.activeDrag.y = centerY;
+
+      this._dispatchPointerAndMouse("down", canvas, centerX, centerY, preset);
     }
 
     _moveDrag(dx, dy) {
       if (!this.activeDrag) return;
       const { canvas, preset } = this.activeDrag;
       const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        this.cancel();
+        return;
+      }
       const margin = this._effectiveMargin(rect);
 
-      let nextX = this.activeDrag.x + dx;
-      let nextY = this.activeDrag.y + dy;
+      const nextX = this.activeDrag.x + dx;
+      const nextY = this.activeDrag.y + dy;
 
-      // Virtual cursor re-centering: if the virtual pointer approaches any
-      // canvas edge, silently release and re-acquire at the canvas center so
-      // continuous orbiting/panning never hits a boundary.
-      if (
-        nextX <= rect.left + margin ||
-        nextX >= rect.right - margin ||
-        nextY <= rect.top + margin ||
-        nextY >= rect.bottom - margin
-      ) {
-        this._dispatchPointerAndMouse("up", canvas, this.activeDrag.x, this.activeDrag.y, {
-          button: preset.button,
-          buttons: 0,
-          ctrlKey: preset.ctrlKey,
-          shiftKey: preset.shiftKey,
-        });
-
-        const centerX = rect.left + rect.width * 0.5;
-        const centerY = rect.top + rect.height * 0.5;
-        this.activeDrag.x = centerX;
-        this.activeDrag.y = centerY;
-
-        this._dispatchPointerAndMouse("down", canvas, centerX, centerY, preset);
-
-        nextX = centerX + dx;
-        nextY = centerY + dy;
+      // Virtual cursor re-centering: if the virtual pointer moves into the edge
+      // margin, release and re-start at the canvas center. Apply the next delta
+      // on the following event rather than emitting a jump move.
+      const nearLeft = nextX <= rect.left + margin && dx < 0;
+      const nearRight = nextX >= rect.right - margin && dx > 0;
+      const nearTop = nextY <= rect.top + margin && dy < 0;
+      const nearBottom = nextY >= rect.bottom - margin && dy > 0;
+      if (nearLeft || nearRight || nearTop || nearBottom) {
+        this._recenterDrag(rect);
+        return;
       }
 
       this.activeDrag.x = nextX;
@@ -299,6 +341,7 @@
     _dispatchPointerAndMouse(phase, canvas, clientX, clientY, state) {
       const screenX = window.screenX + clientX;
       const screenY = window.screenY + clientY;
+      const pointerButton = phase === "move" ? -1 : state.button;
       const mouseButton = phase === "move" ? 0 : state.button;
 
       const common = {
@@ -310,7 +353,6 @@
         clientY,
         screenX,
         screenY,
-        button: mouseButton,
         buttons: state.buttons,
         ctrlKey: state.ctrlKey,
         shiftKey: state.shiftKey,
@@ -324,7 +366,8 @@
       canvas.dispatchEvent(
         new PointerEvent(pointerType, {
           ...common,
-          pointerId: 1,
+          button: pointerButton,
+          pointerId: SYNTHETIC_POINTER_ID,
           pointerType: "mouse",
           isPrimary: true,
           width: 1,
@@ -333,7 +376,12 @@
         })
       );
 
-      canvas.dispatchEvent(new MouseEvent(mouseType, common));
+      canvas.dispatchEvent(
+        new MouseEvent(mouseType, {
+          ...common,
+          button: mouseButton,
+        })
+      );
     }
 
     _dispatchZoom(canvas, clientX, clientY, deltaY) {
@@ -475,6 +523,12 @@
 
       // macOS pinch-to-zoom arrives as wheel events with ctrlKey === true.
       if (e.ctrlKey) {
+        // Flush any pending pan/orbit drag before zooming so Onshape doesn't
+        // cancel or snap the drag state mid-zoom.
+        if (this.driver.isDragging()) {
+          this.driver.endDrag();
+        }
+
         const zoomSpeed = Math.abs(rawDy) / (dtSec * 60.0);
         const mult = speedMultiplier(curve, zoomSpeed);
         // Onshape zooms out on positive wheelDelta (+120) and macOS pinch spread
