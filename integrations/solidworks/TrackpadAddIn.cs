@@ -225,6 +225,11 @@ namespace TrackpadCAD
                 RefreshViewport();
                 ReportMotion();
             }
+            catch (InvalidComObjectException)
+            {
+                DetachViewport();
+                Report("viewport COM object invalidated");
+            }
             catch (COMException ex)
             {
                 DetachViewport();
@@ -330,6 +335,11 @@ namespace TrackpadCAD
                 if (diagnostics)
                     peakRedrawTicks = Math.Max(peakRedrawTicks, Stopwatch.GetTimestamp() - redrawStarted);
                 return 1;
+            }
+            catch (InvalidComObjectException)
+            {
+                nextViewCheck = 0;
+                return 0;
             }
             catch (COMException ex)
             {

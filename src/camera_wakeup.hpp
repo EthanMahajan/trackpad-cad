@@ -26,9 +26,13 @@ public:
     }
 
     bool arm(std::uint64_t delay_us) {
+        if (!wait_) {
+            return false;
+        }
+        const auto bounded_us = (delay_us < 1 ? 1 : (delay_us > 1'000'000 ? 1'000'000 : delay_us));
         LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>(delay_us * 10);
-        if (!wait_ || !SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+        due.QuadPart = -static_cast<LONGLONG>(bounded_us * 10);
+        if (!SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
             return false;
         }
         SetThreadpoolWait(wait_, timer_, nullptr);

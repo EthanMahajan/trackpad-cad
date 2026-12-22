@@ -118,7 +118,8 @@ RawTouchpad::Device& RawTouchpad::discover(HANDLE handle) {
             ? device.name.size() : device.name.find(L'\0'));
         if (const auto first = device.name.find(L'#'); first != std::wstring::npos) {
             const auto last = device.name.find(L'#', first + 1);
-            device.name = device.name.substr(first + 1, last - first - 1);
+            device.name = device.name.substr(first + 1,
+                last == std::wstring::npos ? std::wstring::npos : last - first - 1);
         }
     }
     size = 0;
@@ -216,6 +217,13 @@ void RawTouchpad::receive(HRAWINPUT input, void* context, Receiver receiver) {
         return;
     }
     auto& device = discover(raw->header.hDevice);
+    if (device.descriptor.empty() || device.slots.empty()) {
+        // Retry discovery on the next packet if the descriptor was temporarily
+        // unavailable during device arrival or resume from sleep.
+        devices_.erase(raw->header.hDevice);
+        ++stats_.rejected_packets;
+        return;
+    }
     const auto& hid = raw->data.hid;
     const auto available = size - offsetof(RAWINPUT, data.hid.bRawData);
     if (hid.dwSizeHid == 0 || hid.dwCount > available / hid.dwSizeHid) {

@@ -41,23 +41,27 @@ def _visible_bounds(occurrences, cache, deadline):
     for occurrence in occurrences:
         if perf_counter_ns() >= deadline:
             break
-        path = occurrence.fullPathName
-        if not occurrence.isVisible:
-            cache.pop(path, None)
-            continue
-        component = occurrence.component
-        transform = occurrence.transform2
-        signature = (component.revisionId, tuple(transform.asArray()))
-        cached = cache.get(path)
-        if cached is None or cached[0] != signature:
-            if perf_counter_ns() >= deadline:
-                break
-            bounds = occurrence.boundingBox
-            if bounds is None:
+        try:
+            path = occurrence.fullPathName
+            if not occurrence.isVisible:
                 cache.pop(path, None)
                 continue
-            cached = cache[path] = (signature, _vec(bounds.minPoint), _vec(bounds.maxPoint))
-        result.append((component, transform, cached[1], cached[2]))
+            component = occurrence.component
+            transform = occurrence.transform2
+            signature = (component.revisionId, tuple(transform.asArray()))
+            cached = cache.get(path)
+            if cached is None or cached[0] != signature:
+                if perf_counter_ns() >= deadline:
+                    break
+                bounds = occurrence.boundingBox
+                if bounds is None:
+                    cache.pop(path, None)
+                    continue
+                cached = cache[path] = (signature, _vec(bounds.minPoint), _vec(bounds.maxPoint))
+            result.append((component, transform, cached[1], cached[2]))
+        except (RuntimeError, AttributeError):
+            # Skip occurrences invalidated during an assembly rebuild or edit.
+            continue
     return result
 
 
@@ -72,7 +76,11 @@ def visible_orbit_pivot(root, eye, target, up, width, height, ortho, cache):
     if remaining <= 0:
         return center_hit
     # Reserve a share of the remaining time for a real surface intersection.
-    visible_bounds = _visible_bounds(root.allOccurrences, cache, deadline - remaining // 2)
+    try:
+        occurrences = root.allOccurrences
+    except (RuntimeError, AttributeError):
+        return center_hit
+    visible_bounds = _visible_bounds(occurrences, cache, deadline - remaining // 2)
 
     for index, (origin, direction) in enumerate(chain(((origin, direction),), rays)):
         if index > 0 and perf_counter_ns() >= deadline:

@@ -85,7 +85,15 @@ const Response& GestureEngine::response(Drag drag) const {
 
 void GestureEngine::cancel() {
     previous_.reset();
+    previous_scan_time_.reset();
     drag_ = Drag::none;
+    intent_ = Intent::undecided;
+    pan_started_ = false;
+    pinch_started_ = false;
+    filtered_pan_ = {};
+    filtered_zoom_ = 0;
+    pan_velocity_ = {};
+    zoom_velocity_ = 0;
     coast_pan_ = {};
     coast_zoom_ = 0;
 }
@@ -171,7 +179,7 @@ Navigation GestureEngine::update(const Frame& frame) {
             dt = ticks * 0.0001;
         }
     }
-    if (dt <= 0) {
+    if (dt <= 0 || !std::isfinite(dt)) {
         rebase(pair, frame);
         return {};
     }
@@ -187,7 +195,8 @@ Navigation GestureEngine::update(const Frame& frame) {
     const double pan_limit = settings_.reject_pan_spikes && drag == Drag::pan
         ? std::min(.075, .025 + 3 * dt)
         : .16;
-    if (length(movement) > pan_limit || std::abs(zoom) > 0.5) {
+    if (!std::isfinite(movement.x) || !std::isfinite(movement.y) || !std::isfinite(zoom) ||
+        length(movement) > pan_limit || std::abs(zoom) > 0.5) {
         rebase(pair, frame);
         return {};
     }

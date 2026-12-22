@@ -109,6 +109,54 @@ struct Counters {
     std::uint64_t first_camera_after_command_peak_microseconds{};
 };
 
+struct HealthCounters {
+    std::uint64_t raw_pointer_fallbacks{};
+    std::uint64_t recovered_stalls{};
+    std::uint64_t pruned_held_pointers{};
+    std::uint64_t pruned_targets{};
+    std::uint64_t geometry_updates{};
+    std::uint64_t hotkey_failures{};
+    std::uint64_t raw_class_reused{};
+    std::uint64_t raw_registration_lost{};
+};
+
+HWND fusion_canvas_at(HWND root, POINT screen) {
+    HWND canvas = WindowFromPoint(screen);
+    if (canvas && GetAncestor(canvas, GA_ROOT) == root) {
+        return canvas;
+    }
+    // During startup another window can cover the center of Fusion. Search
+    // within Fusion's own window until the point has no deeper child.
+    canvas = root;
+    for (POINT client = screen; ScreenToClient(canvas, &client); client = screen) {
+        const HWND child = ChildWindowFromPointEx(canvas, client,
+            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+        if (!child || child == canvas) {
+            break;
+        }
+        canvas = child;
+    }
+    return canvas;
+}
+
+bool compute_fusion_area(HWND window, RECT& area, POINT& center) {
+    RECT client{};
+    POINT origin{};
+    if (!window || !IsWindowVisible(window) || !IsWindowEnabled(window) || IsIconic(window) ||
+        !GetClientRect(window, &client) || !ClientToScreen(window, &origin)) {
+        return false;
+    }
+    // Fusion's viewport API and Win32 can use different screen units at high
+    // DPI. Use Win32 client coordinates for hit testing throughout this bridge.
+    area = {origin.x + client.right * 28 / 100, origin.y + client.bottom * 25 / 100,
+            origin.x + client.right * 85 / 100, origin.y + client.bottom * 85 / 100};
+    if (area.left >= area.right || area.top >= area.bottom) {
+        return false;
+    }
+    center = {area.left + (area.right - area.left) / 2, area.top + (area.bottom - area.top) / 2};
+    return true;
+}
+
 // Deliver Fusion's native mouse conventions to the same in-process window. The
 // synthetic coordinates stay local to Fusion and no global button state is set.
 class FusionMouse final : public cad::NavigationBackend {
@@ -257,8 +305,9 @@ public:
         }
         constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
         hotkey_ = RegisterHotKey(window_, emergency_id, mods, exact_view_ ? VK_F8 : VK_F12);
-        if (!hotkey_ && !exact_view_) {
-            return GetLastError();
+        if (!hotkey_) {
+            // Do not refuse to attach if another app or stale registration owns the hotkey.
+            ++health_.hotkey_failures;
         }
         if (diagnostics_) {
             sample_hotkey_ = RegisterHotKey(window_, sample_id, mods, exact_view_ ? VK_F7 : VK_F11);
@@ -324,7 +373,7 @@ public:
         }
     }
 
-    bool active() const { return subclassed_ && (exact_view_ || IsWindow(canvas_)); }
+    bool active() const { return subclassed_ && (exact_view_ ? IsWindow(canvas_) : IsWindow(window_)); }
 
     void command_boundary() {
         if (!subclassed_ || !camera_) {
@@ -347,6 +396,8 @@ public:
         snapshot.raw_decode_peak_microseconds = raw_.stats().peak_microseconds;
         return snapshot;
     }
+
+    HealthCounters health() const { return health_; }
 
     std::uint64_t gesture_id() const { return counters_.claimed_gestures; }
 
@@ -388,10 +439,13 @@ private:
         type.hInstance = GetModuleHandleW(nullptr);
         type.lpszClassName = raw_class;
         type.lpfnWndProc = process_raw_message;
-        if (!RegisterClassW(&type)) {
+        if (RegisterClassW(&type)) {
+            raw_class_registered_ = true;
+        } else if (GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            ++health_.raw_class_reused;
+        } else {
             return;
         }
-        raw_class_registered_ = true;
         raw_window_ = CreateWindowW(raw_class, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, type.hInstance, this);
         if (raw_window_ && raw_.start(raw_window_)) {
             counters_.raw_available = 1;
@@ -467,9 +521,7 @@ private:
     }
 
     void contact_frame(HANDLE device, const cad::Frame& frame) {
-        if (exact_view_) {
-            last_raw_frame_ = frame.microseconds;
-        }
+        last_raw_frame_ = frame.microseconds;
         if (sample_device_ || pointer_drives_motion_) {
             return;
         }
@@ -573,6 +625,9 @@ private:
                 }
                 RemoveWindowSubclass(window, dispatch, subclass_id);
                 receiver.cancel_motion();
+                if (!receiver.exact_view_ && window == receiver.canvas_) {
+                    receiver.update_fusion_geometry();
+                }
             }
             if (message == WM_SIZE || message == WM_MOVE || message == WM_DPICHANGED || message == WM_NCDESTROY ||
                 message == WM_TIMER || message == WM_HOTKEY) {
@@ -589,14 +644,62 @@ private:
         return DefSubclassProc(window, message, wp, lp);
     }
 
+    void update_fusion_geometry() {
+        if (exact_view_ || !IsWindow(window_)) {
+            return;
+        }
+        RECT area{};
+        POINT center{};
+        if (!compute_fusion_area(window_, area, center)) {
+            return;
+        }
+        area_ = area;
+        const HWND next_canvas = fusion_canvas_at(window_, center);
+        if (next_canvas && GetWindowThreadProcessId(next_canvas, nullptr) == GetCurrentThreadId()) {
+            canvas_ = next_canvas;
+        }
+        ++health_.geometry_updates;
+    }
+
     void observe_target(HWND hwnd) {
-        if (hwnd == window_ || std::find(targets_.begin(), targets_.end(), hwnd) != targets_.end()) {
+        if (hwnd == window_ || !IsWindow(hwnd)) {
+            return;
+        }
+        // Evict destroyed child HWNDs so long sessions with frequent command
+        // or widget churn cannot exhaust the fixed subclass slot table.
+        for (auto& slot : targets_) {
+            if (slot && !IsWindow(slot)) {
+                slot = nullptr;
+                ++health_.pruned_targets;
+            }
+        }
+        if (std::find(targets_.begin(), targets_.end(), hwnd) != targets_.end()) {
             return;
         }
         const auto free = std::find(targets_.begin(), targets_.end(), nullptr);
         if (free != targets_.end() && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId() &&
             SetWindowSubclass(hwnd, dispatch, subclass_id, reinterpret_cast<DWORD_PTR>(this))) {
             *free = hwnd;
+        }
+    }
+
+    void prune_held_pointers() {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < held_count_; ++i) {
+            POINTER_INFO pi{};
+            const bool alive = GetPointerInfo(held_[i], &pi) &&
+                (pi.pointerFlags & POINTER_FLAG_INCONTACT) != 0 &&
+                (pi.pointerFlags & POINTER_FLAG_CANCELED) == 0;
+            if (alive) {
+                held_[write++] = held_[i];
+            } else {
+                ++health_.pruned_held_pointers;
+            }
+        }
+        held_count_ = write;
+        if (held_count_ == 0) {
+            owned_ = false;
+            pointer_drives_motion_ = false;
         }
     }
 
@@ -647,16 +750,28 @@ private:
         }
         ++counters_.pointer_messages;
         counters_.down_messages += message == WM_POINTERDOWN;
-        if (message == WM_POINTERDOWN && restart_pointer_on_down_) {
-            held_count_ = 0;
-            restart_pointer_on_down_ = false;
+        if (message == WM_POINTERDOWN) {
+            if (restart_pointer_on_down_) {
+                held_count_ = 0;
+                restart_pointer_on_down_ = false;
+            } else if (held_count_ > 0) {
+                prune_held_pointers();
+            }
         }
         if (message == WM_POINTERDOWN && held_count_ == 0) {
             POINT cursor{};
             owned_ = GetCursorPos(&cursor) && in_view(cursor, true);
             sequence_.cancelled = false;
             if (owned_) {
-                const bool recent_raw = !exact_view_ || (last_raw_frame_ && now() - last_raw_frame_ < 100'000);
+                const auto current = now();
+                const bool recent_raw = last_raw_frame_ && current >= last_raw_frame_ &&
+                    current - last_raw_frame_ < 100'000;
+                if (counters_.raw_available && !recent_raw && !sample_device_) {
+                    ++health_.raw_pointer_fallbacks;
+                    if (!raw_registration_is_current()) {
+                        ++health_.raw_registration_lost;
+                    }
+                }
                 pointer_drives_motion_ = !counters_.raw_available || !recent_raw || sample_device_;
                 if (pointer_drives_motion_) {
                     cancel_motion();
@@ -685,7 +800,7 @@ private:
                 feed(id, info);
             }
         }
-        if (message == WM_POINTERUP) {
+        if (message == WM_POINTERUP || (info.pointerFlags & POINTER_FLAG_CANCELED) != 0) {
             const auto end = held_.begin() + held_count_;
             const auto found = std::find(held_.begin(), end, id);
             if (found != end) {
@@ -807,16 +922,27 @@ private:
     }
 
     void queue_camera() {
+        const auto time = now();
+        // Self-heal if a posted message or waitable timer callback was dropped
+        // during a heavy UI stall so camera delivery never permanently jams.
+        if (post_pending_ && time >= posted_at_ && time - posted_at_ > 500'000) {
+            post_pending_ = false;
+            ++health_.recovered_stalls;
+        }
+        if (deadline_armed_ && time >= deadline_at_ + 250'000) {
+            deadline_armed_ = false;
+            ++health_.recovered_stalls;
+        }
         if (!subclassed_ || post_pending_ || delivery_active_ || pending_motion_.empty()) {
             return;
         }
-        const auto time = now();
         if (time < next_delivery_) {
             if (deadline_armed_ || delivery_timer_) {
                 return;
             }
             deadline_armed_ = camera_wakeup_.arm(next_delivery_ - time);
             if (deadline_armed_) {
+                deadline_at_ = next_delivery_;
                 return;
             }
             const auto delay = static_cast<UINT>((next_delivery_ - time + 999) / 1000);
@@ -851,6 +977,9 @@ private:
     }
 
     void camera_command(cad::Drag drag, cad::Vector motion, double zoom, std::uint64_t batch_started) {
+        if (!exact_view_ && !IsWindow(canvas_)) {
+            update_fusion_geometry();
+        }
         const auto start = now();
         const bool first_orbit = drag == cad::Drag::orbit && std::exchange(first_orbit_pending_, false);
         const auto command_boundary = counters_.command_boundaries;
@@ -886,6 +1015,7 @@ private:
             counters_.zoom_updates += zoom != 0;
         } else {
             ++counters_.camera_failures;
+            restart_pointer_on_down_ = true;
             cancel_motion();
         }
     }
@@ -1076,10 +1206,11 @@ private:
         case WM_XBUTTONDOWN:
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
+            restart_pointer_on_down_ = true;
             cancel_motion();
             break;
         case WM_ACTIVATEAPP:
-            if (exact_view_ && !wp) {
+            if (!wp) {
                 stop_sample();
                 cancel_motion();
                 restart_pointer_on_down_ = true;
@@ -1100,11 +1231,11 @@ private:
         case WM_SIZE:
         case WM_MOVE:
         case WM_DPICHANGED:
-            if (exact_view_) {
-                cancel_motion();
-                break;
+            cancel_motion();
+            if (!exact_view_) {
+                update_fusion_geometry();
             }
-            [[fallthrough]];
+            break;
         case WM_NCDESTROY:
             detach();
             break;
@@ -1169,6 +1300,7 @@ private:
     bool discarding_stale_input_{};
     UINT motion_message_{};
     std::uint64_t posted_at_{};
+    std::uint64_t deadline_at_{};
     std::uint64_t next_delivery_{};
     std::uint64_t camera_cost_{cad::initial_camera_cost};
     bool awaiting_command_camera_{};
@@ -1182,6 +1314,7 @@ private:
     bool first_orbit_pending_{true};
     bool delivery_active_{};
     Counters counters_;
+    HealthCounters health_;
 };
 
 // Fusion's stop handler owns cleanup. Avoid User32 calls under the DLL loader
@@ -1211,24 +1344,6 @@ DWORD attach_receiver(HWND root, HWND canvas, RECT area, const Profile& profile,
     }
 }
 
-HWND fusion_canvas_at(HWND root, POINT screen) {
-    HWND canvas = WindowFromPoint(screen);
-    if (canvas && GetAncestor(canvas, GA_ROOT) == root) {
-        return canvas;
-    }
-    // During startup another window can cover the center of Fusion. Search
-    // within Fusion's own window until the point has no deeper child.
-    canvas = root;
-    for (POINT client = screen; ScreenToClient(canvas, &client); client = screen) {
-        const HWND child = ChildWindowFromPointEx(canvas, client,
-            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
-        if (!child || child == canvas) {
-            break;
-        }
-        canvas = child;
-    }
-    return canvas;
-}
 }  // namespace
 
 extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, CameraUpdate camera) noexcept {
@@ -1244,22 +1359,23 @@ extern "C" __declspec(dllexport) DWORD cad_attach(const Profile* profile, Camera
         profile->inertia_mask < 0 || profile->inertia_mask > 7) {
         return ERROR_INVALID_PARAMETER;
     }
-    const HWND window = GetAncestor(GetActiveWindow(), GA_ROOTOWNER);
-    RECT client{};
-    POINT origin{};
-    if (!window || !IsWindowVisible(window) || !IsWindowEnabled(window) || IsIconic(window) ||
-        GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() ||
-        !GetClientRect(window, &client) || !ClientToScreen(window, &origin)) {
+    const auto thread = GetCurrentThreadId();
+    HWND source = GetActiveWindow();
+    if (!source) {
+        const HWND foreground = GetForegroundWindow();
+        if (foreground && GetWindowThreadProcessId(foreground, nullptr) == thread) {
+            source = foreground;
+        }
+    }
+    const HWND window = source ? GetAncestor(source, GA_ROOTOWNER) : nullptr;
+    RECT area{};
+    POINT center{};
+    if (!window || GetWindowThreadProcessId(window, nullptr) != thread ||
+        !compute_fusion_area(window, area, center)) {
         return ERROR_INVALID_WINDOW_HANDLE;
     }
-    // Fusion's viewport API and Win32 can use different screen units at high
-    // DPI. Use Win32 client coordinates for hit testing throughout this bridge.
-    const RECT area{origin.x + client.right * 28 / 100, origin.y + client.bottom * 25 / 100,
-                    origin.x + client.right * 85 / 100, origin.y + client.bottom * 85 / 100};
-    const POINT center{area.left + (area.right - area.left) / 2, area.top + (area.bottom - area.top) / 2};
     const HWND canvas = fusion_canvas_at(window, center);
-    if (area.left >= area.right || area.top >= area.bottom ||
-        GetWindowThreadProcessId(canvas, nullptr) != GetCurrentThreadId()) {
+    if (!canvas || GetWindowThreadProcessId(canvas, nullptr) != thread) {
         return ERROR_INVALID_WINDOW_HANDLE;
     }
     return attach_receiver(window, canvas, area, *profile, camera);
@@ -1354,5 +1470,11 @@ extern "C" __declspec(dllexport) void cad_batch_latency(BOOL first_orbit, std::u
     if (p95 && peak) {
         *p95 = receiver ? (*receiver)->latency(first_orbit != FALSE).p95() : 0;
         *peak = receiver ? (*receiver)->latency(first_orbit != FALSE).peak() : 0;
+    }
+}
+
+extern "C" __declspec(dllexport) void cad_health_counters(HealthCounters* counters) noexcept {
+    if (counters) {
+        *counters = receiver ? (*receiver)->health() : HealthCounters{};
     }
 }

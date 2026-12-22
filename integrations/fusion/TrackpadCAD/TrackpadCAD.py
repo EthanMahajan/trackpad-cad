@@ -39,6 +39,7 @@ _orbit_bounds = {}
 _diagnostics = False
 _navigation_enabled = False
 _resume_event_registered = False
+_resume_pending = False
 _attach_us = 0
 _readback_changes = 0
 _viewport_refreshes = 0
@@ -48,6 +49,8 @@ _cursor_zoom_peak_drift = 0.0
 _orbit_pick_hits = 0
 _orbit_pick_peak_us = 0
 _orbit_pivot_peak_drift = 0.0
+_camera_failure_reasons = {}
+_last_camera_failure = None
 
 CameraUpdate = ctypes.CFUNCTYPE(wintypes.BOOL, ctypes.c_int, ctypes.c_double, ctypes.c_double,
                                ctypes.c_double, wintypes.HWND, wintypes.LONG, wintypes.LONG)
@@ -67,6 +70,12 @@ class Counters(ctypes.Structure):
         'camera_updates_over_17ms', 'camera_updates_over_33ms', 'raw_decode_peak_microseconds',
         'command_boundaries', 'owned_foreground_updates', 'first_camera_microseconds',
         'first_camera_after_command_peak_microseconds')]
+
+
+class HealthCounters(ctypes.Structure):
+    _fields_ = [(key, ctypes.c_uint64) for key in (
+        'raw_pointer_fallbacks', 'recovered_stalls', 'pruned_held_pointers', 'pruned_targets',
+        'geometry_updates', 'hotkey_failures', 'raw_class_reused', 'raw_registration_lost')]
 
 
 class Profile(ctypes.Structure):
@@ -118,12 +127,23 @@ def read_profile(data):
     return profile, backend, camera_options(data), data.get('diagnostics') is True
 
 
+def _record_camera_failure(reason):
+    global _last_camera_failure
+    _last_camera_failure = reason
+    if _diagnostics:
+        _camera_failure_reasons[reason] = _camera_failure_reasons.get(reason, 0) + 1
+
+
 def report_diagnostics():
     if not _diagnostics or _native is None:
         return
     counts = Counters()
     _native.cad_counters(ctypes.byref(counts))
     values = {key: getattr(counts, key) for key, _ in Counters._fields_}
+    if hasattr(_native, 'cad_health_counters'):
+        health = HealthCounters()
+        _native.cad_health_counters(ctypes.byref(health))
+        values['health'] = {key: getattr(health, key) for key, _ in HealthCounters._fields_}
     p95, peak = ctypes.c_uint64(), ctypes.c_uint64()
     for first_orbit, label in ((False, 'batch'), (True, 'first_orbit')):
         _native.cad_batch_latency(first_orbit, ctypes.byref(p95), ctypes.byref(peak))
@@ -139,6 +159,8 @@ def report_diagnostics():
     values['orbit_pick_hits'] = _orbit_pick_hits
     values['orbit_pick_peak_microseconds'] = _orbit_pick_peak_us
     values['orbit_pivot_peak_drift_pixels'] = _orbit_pivot_peak_drift
+    values['camera_failure_reasons'] = dict(_camera_failure_reasons)
+    values['last_camera_failure'] = _last_camera_failure
     try:
         path = HERE / 'navigation-diagnostics.json'
         temporary = path.with_suffix('.tmp')
@@ -186,8 +208,8 @@ def current_orbit_pivot(app, center, eye, target, up, width, height, ortho):
         started = perf_counter_ns() if _diagnostics else None
         try:
             _orbit_pivot = resolve_pivot(app, center, eye, target, up, width, height, ortho)
-        except RuntimeError:
-            # A feature preview can temporarily hide geometry from the API.
+        except (RuntimeError, AttributeError):
+            # A feature preview or automation edit can temporarily hide geometry from the API.
             _orbit_pivot = None
         if started is not None:
             _orbit_pick_hits += _orbit_pivot is not None
@@ -222,21 +244,51 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
     global _scene_update_peak_us, _orbit_gesture, _orbit_pivot_peak_drift
     app = adsk.core.Application.get()
     try:
+        if _camera_options is None:
+            _record_camera_failure('no_options')
+            return False
         viewport = app.activeViewport
         if not viewport:
+            _record_camera_failure('no_viewport')
             return False
         camera = viewport.camera
         target_point = camera.target
         eye, target, up = xyz(camera.eye), xyz(target_point), xyz(camera.upVector)
         old_eye, old_target = eye, target
-        ortho, width, height = camera.getExtents()
+        distance = math.hypot(*(eye - target))
+        if not (distance > 1e-9 and math.hypot(*up) > 1e-9):
+            _record_camera_failure('degenerate_camera')
+            return False
+        if math.hypot(*up.cross(eye - target)) <= 1e-9 * distance * math.hypot(*up):
+            _record_camera_failure('collinear_up')
+            return False
+        # Check cameraType explicitly: Fusion throws RuntimeError when calling
+        # getExtents() on a PerspectiveCameraType in newer API versions.
+        cam_type = camera.cameraType
+        if cam_type == adsk.core.CameraTypes.OrthographicCameraType:
+            ok, width, height = camera.getExtents()
+            if not ok:
+                _record_camera_failure('get_extents_false')
+                return False
+            ortho = True
+        elif cam_type == adsk.core.CameraTypes.PerspectiveWithOrthoFacesCameraType:
+            try:
+                ok, width, height = camera.getExtents()
+                ortho = bool(ok)
+            except RuntimeError:
+                ortho = False
+        else:
+            ortho = False
         if not ortho:
             view_height = viewport.height
-            if not view_height:
+            angle = camera.perspectiveAngle
+            if not view_height or not (0 < angle < math.pi):
+                _record_camera_failure('invalid_perspective')
                 return False
-            height = 2 * math.hypot(*(eye - target)) * math.tan(camera.perspectiveAngle / 2)
+            height = 2 * distance * math.tan(angle / 2)
             width = height * viewport.width / view_height
         if not (0 < width < 1e12 and 0 < height < 1e12):
+            _record_camera_failure('invalid_extents')
             return False
         old_extents = (width, height)
         (pan_gain, orbit_gain, zoom_gain), directions, style, orbit_center, zoom_target = _camera_options
@@ -277,12 +329,14 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
         if drag == 2:
             camera.upVector = adsk.core.Vector3D.create(*up)
         if ortho and log_zoom and not camera.setExtents(width, height):
+            _record_camera_failure('set_extents_false')
             return False
         scene_started = perf_counter_ns() if _diagnostics else None
         viewport.camera = camera
         # A Win32 paint can update hover highlights without redrawing Fusion's
         # scene. Refresh explicitly after each coalesced camera update.
         if not viewport.refresh():
+            _record_camera_failure('refresh_false')
             return False
         if _diagnostics and scene_started is not None:
             _scene_update_peak_us = max(_scene_update_peak_us, (perf_counter_ns() - scene_started) // 1000)
@@ -303,7 +357,8 @@ def update_camera(drag, dx, dy, log_zoom, canvas, x, y):
                     _orbit_pivot_peak_drift = max(_orbit_pivot_peak_drift,
                         math.hypot(projected.x - pivot_screen.x, projected.y - pivot_screen.y))
         return True
-    except Exception:
+    except Exception as exc:
+        _record_camera_failure(f'exception:{type(exc).__name__}')
         app.log('Trackpad CAD camera update failed.\n' + traceback.format_exc())
         return False
 
@@ -340,6 +395,8 @@ def attach_view(app):
     _orbit_gesture = None
     _orbit_pick_hits = _orbit_pick_peak_us = 0
     _orbit_pivot_peak_drift = 0.0
+    _camera_failure_reasons.clear()
+    _last_camera_failure = None
     update = update_camera if backend == 'camera' else CameraUpdate()
     result = _native.cad_attach(ctypes.byref(profile), update)
     if result:
@@ -501,7 +558,7 @@ class SettingsExecuted(adsk.core.CommandEventHandler):
             temporary.replace(PROFILE_FILE)
             _camera_options = new_options
             _orbit_gesture = None
-            if _native.cad_active():
+            if _native is not None and _native.cad_active():
                 configure_curves(*curves)
         except Exception as error:
             adsk.core.Application.get().userInterface.messageBox(str(error), 'Trackpad CAD Settings')
@@ -534,8 +591,17 @@ class DocumentDeactivating(adsk.core.DocumentEventHandler):
 
 
 def request_resume():
-    if _navigation_enabled and _native is not None and not _native.cad_navigation_suspended():
+    global _resume_pending
+    if (not _navigation_enabled or _resume_pending or _native is None or
+            _native.cad_navigation_suspended() or _native.cad_active()):
+        return
+    _resume_pending = True
+    try:
         adsk.core.Application.get().fireCustomEvent(RESUME_EVENT_ID)
+    except Exception as error:
+        _resume_pending = False
+        if _diagnostics:
+            adsk.core.Application.get().log(f'Trackpad CAD resume queue failed. {error}')
 
 
 class DocumentActivated(adsk.core.DocumentEventHandler):
@@ -574,6 +640,8 @@ class CommandTerminated(CommandBoundary):
 
 class ResumeNavigation(adsk.core.CustomEventHandler):
     def notify(self, args):
+        global _resume_pending
+        _resume_pending = False
         if (not _navigation_enabled or _native is None or _native.cad_navigation_suspended() or
                 _native.cad_active()):
             return
@@ -617,6 +685,9 @@ def run(context):
         _native.cad_batch_latency.argtypes = [wintypes.BOOL, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         _native.cad_batch_latency.restype = None
         _native.cad_counters.restype = None
+        if hasattr(_native, 'cad_health_counters'):
+            _native.cad_health_counters.argtypes = [ctypes.POINTER(HealthCounters)]
+            _native.cad_health_counters.restype = None
         _native.cad_viewport_gesture_id.argtypes = []
         _native.cad_viewport_gesture_id.restype = ctypes.c_uint64
         _native.cad_set_viewport_curves.argtypes = [ctypes.POINTER(SpeedCurve), ctypes.POINTER(SpeedCurve)]
@@ -651,20 +722,39 @@ def run(context):
 
 
 def stop(context):
-    global _native, _execute, _navigation_enabled, _resume_event_registered
+    global _native, _execute, _navigation_enabled, _resume_event_registered, _resume_pending
     _navigation_enabled = False
+    _resume_pending = False
     _orbit_bounds.clear()
     if _native is not None and hasattr(_native, 'cad_detach'):
-        report_diagnostics()
-        _native.cad_detach()
+        try:
+            report_diagnostics()
+        except Exception:
+            pass
+        try:
+            _native.cad_detach()
+        except Exception:
+            pass
     while _bindings:
         event, handler = _bindings.pop()
-        event.remove(handler)
+        try:
+            event.remove(handler)
+        except Exception:
+            pass
     if _resume_event_registered:
-        adsk.core.Application.get().unregisterCustomEvent(RESUME_EVENT_ID)
+        try:
+            adsk.core.Application.get().unregisterCustomEvent(RESUME_EVENT_ID)
+        except Exception:
+            pass
         _resume_event_registered = False
     while _controls:
-        _controls.pop().deleteMe()
+        try:
+            _controls.pop().deleteMe()
+        except Exception:
+            pass
     while _definitions:
-        _definitions.pop().deleteMe()
+        try:
+            _definitions.pop().deleteMe()
+        except Exception:
+            pass
     _execute = _native = None
